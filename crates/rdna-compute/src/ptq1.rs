@@ -82,6 +82,18 @@ pub enum Ptq1Prep<'a> {
     SigmoidGate { gate: &'a GpuTensor },
 }
 
+impl Ptq1Prep<'_> {
+    /// `(mode, x2, weight)` kernel arguments of the prep code (`ptq1.hip`).
+    pub(crate) fn kernel_args(&self) -> (i32, *mut c_void, *mut c_void) {
+        match *self {
+            Ptq1Prep::RmsNorm { weight } => (1, null(), weight.buf.as_ptr()),
+            Ptq1Prep::SwiGlu { up } => (2, up.buf.as_ptr(), null()),
+            Ptq1Prep::GatedHeadNorm { z, weight } => (3, z.buf.as_ptr(), weight.buf.as_ptr()),
+            Ptq1Prep::SigmoidGate { gate } => (4, gate.buf.as_ptr(), null()),
+        }
+    }
+}
+
 /// Prep stage of a chained GEMV launch: `op` over `x`, times `signs`, the
 /// normalized Hadamard transform per 1024 block, then q8 into the GEMV's
 /// activation. `vout` receives the value before the signs: the input of
@@ -182,13 +194,13 @@ impl Ptq1Sync {
     }
 }
 
-enum Karg {
+pub(crate) enum Karg {
     P(*mut c_void),
     I(i32),
     F(f32),
 }
 
-fn null() -> *mut c_void {
+pub(crate) fn null() -> *mut c_void {
     std::ptr::null_mut()
 }
 
@@ -200,8 +212,21 @@ impl Gpu {
         block: [u32; 3],
         args: &[Karg],
     ) -> HipResult<()> {
+        self.ptq1_launch_in(MODULE, kernels::PTQ1_SRC, func, grid, block, args)
+    }
+
+    /// Compile `func` from `src` (module `module`) on first use and launch it.
+    pub(crate) fn ptq1_launch_in(
+        &mut self,
+        module: &str,
+        src: &str,
+        func: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        args: &[Karg],
+    ) -> HipResult<()> {
         self.bind_thread()?;
-        self.ensure_kernel(MODULE, kernels::PTQ1_SRC, func)?;
+        self.ensure_kernel(module, src, func)?;
         // kernelParams entries point at 8-byte slots; i32/f32 occupy the low
         // half, which is what the runtime copies on a little-endian host.
         let mut slots: Vec<u64> = args
@@ -289,14 +314,7 @@ impl Gpu {
         let (mode, px, px2, pnw, signs, vout, eps) = match &chain.prep {
             Some(p) => {
                 assert!(p.x.numel() >= k && p.signs.numel() >= k);
-                let (mode, x2, nw) = match p.op {
-                    Ptq1Prep::RmsNorm { weight } => (1, null(), weight.buf.as_ptr()),
-                    Ptq1Prep::SwiGlu { up } => (2, up.buf.as_ptr(), null()),
-                    Ptq1Prep::GatedHeadNorm { z, weight } => {
-                        (3, z.buf.as_ptr(), weight.buf.as_ptr())
-                    }
-                    Ptq1Prep::SigmoidGate { gate } => (4, gate.buf.as_ptr(), null()),
-                };
+                let (mode, x2, nw) = p.op.kernel_args();
                 let vout = p.vout.map_or(null(), |v| v.buf.as_ptr());
                 (
                     mode,
@@ -492,36 +510,27 @@ impl Gpu {
     }
 }
 
+/// Test references shared by the decode and prefill tests.
 #[cfg(test)]
-mod tests {
-    //! GPU against independent CPU references. The GEMV reference decodes each
-    //! weight with llama.cpp's remainder recurrence (`ggml-quants.c`,
-    //! PTQ1_0), not the digit planes the kernel uses; the prep reference runs
-    //! the norm, the Sylvester transform and the q8 rounding in f64.
-    use super::*;
-
-    fn try_gpu() -> Option<crate::gpu_test::TestGpu> {
-        crate::gpu_test::init().ok()
-    }
-
-    struct Rng(u64);
+pub(crate) mod testutil {
+    pub(crate) struct Rng(pub u64);
     impl Rng {
-        fn next(&mut self) -> u64 {
+        pub fn next(&mut self) -> u64 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             self.0
         }
-        fn below(&mut self, n: u64) -> u64 {
+        pub fn below(&mut self, n: u64) -> u64 {
             self.next() % n
         }
-        fn unit(&mut self) -> f64 {
+        pub fn unit(&mut self) -> f64 {
             (self.next() >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
         }
     }
 
     /// llama.cpp's PTQ1_0 decode of one 28-byte block into 128 trits in {-1, 0, 1}.
-    fn llama_trits(block: &[u8]) -> [i32; 128] {
+    pub(crate) fn llama_trits(block: &[u8]) -> [i32; 128] {
         const POW3: [u32; 5] = [1, 3, 9, 27, 81];
         let digit = |byte: u8, n: usize| {
             let q = (byte as u32 * POW3[n]) & 0xFF;
@@ -544,6 +553,40 @@ mod tests {
             }
         }
         t
+    }
+
+    /// `rows × k/128` random PTQ1_0 blocks: even blocks cycle every legal qs
+    /// byte through every position, odd blocks are random; random qh and scales.
+    pub(crate) fn random_blocks(rng: &mut Rng, rows: usize, k: usize) -> Vec<u8> {
+        let mut w = vec![0u8; rows * k / 128 * super::PTQ1_BLOCK_BYTES];
+        for (i, blk) in w.chunks_mut(super::PTQ1_BLOCK_BYTES).enumerate() {
+            for (m, b) in blk[..24].iter_mut().enumerate() {
+                *b = if i % 2 == 0 {
+                    ((i * 24 + m) % 243) as u8
+                } else {
+                    rng.below(243) as u8
+                };
+            }
+            blk[24] = rng.below(81) as u8;
+            blk[25] = rng.below(81) as u8;
+            let dw = half::f16::from_f64(rng.unit() * 0.05);
+            blk[26..28].copy_from_slice(&dw.to_le_bytes());
+        }
+        w
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! GPU against independent CPU references. The GEMV reference decodes each
+    //! weight with llama.cpp's remainder recurrence (`ggml-quants.c`,
+    //! PTQ1_0), not the digit planes the kernel uses; the prep reference runs
+    //! the norm, the Sylvester transform and the q8 rounding in f64.
+    use super::testutil::{llama_trits, random_blocks, Rng};
+    use super::*;
+
+    fn try_gpu() -> Option<crate::gpu_test::TestGpu> {
+        crate::gpu_test::init().ok()
     }
 
     fn upload_act(gpu: &mut Gpu, q: &[i8], d: &[f32], s: &[i32]) -> Ptq1Act {
@@ -572,22 +615,7 @@ mod tests {
             let nb = k / 128;
             let seg_rows = [48usize, 32, 16];
             let rows: usize = seg_rows.iter().sum();
-            let mut w = vec![0u8; rows * nb * PTQ1_BLOCK_BYTES];
-            for (i, blk) in w.chunks_mut(PTQ1_BLOCK_BYTES).enumerate() {
-                for (m, b) in blk[..24].iter_mut().enumerate() {
-                    // Even blocks cycle every legal qs byte through every
-                    // position; odd blocks are random.
-                    *b = if i % 2 == 0 {
-                        ((i * 24 + m) % 243) as u8
-                    } else {
-                        rng.below(243) as u8
-                    };
-                }
-                blk[24] = rng.below(81) as u8;
-                blk[25] = rng.below(81) as u8;
-                let dw = half::f16::from_f64(rng.unit() * 0.05);
-                blk[26..28].copy_from_slice(&dw.to_le_bytes());
-            }
+            let w = random_blocks(&mut rng, rows, k);
             let q: Vec<i8> = (0..k)
                 .map(|_| (rng.below(255) as i32 - 127) as i8)
                 .collect();
@@ -779,15 +807,7 @@ mod tests {
         let rows = 16;
         let eps = 1e-6;
         let sync = Ptq1Sync::new(&mut gpu, 1).unwrap();
-        let mut w_bytes = vec![0u8; rows * nb * PTQ1_BLOCK_BYTES];
-        for blk in w_bytes.chunks_mut(PTQ1_BLOCK_BYTES) {
-            for b in blk[..24].iter_mut() {
-                *b = rng.below(243) as u8;
-            }
-            blk[24] = rng.below(81) as u8;
-            blk[25] = rng.below(81) as u8;
-            blk[26..28].copy_from_slice(&half::f16::from_f64(rng.unit() * 0.05).to_le_bytes());
-        }
+        let w_bytes = random_blocks(&mut rng, rows, k);
         let w = gpu.upload_raw(&w_bytes, &[w_bytes.len()]).unwrap();
         let y = gpu.zeros(&[rows], DType::F32).unwrap();
         for op in 1u8..=4 {
