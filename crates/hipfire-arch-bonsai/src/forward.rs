@@ -48,6 +48,11 @@ pub fn decode_step(
         .memcpy_htod(&st.s.token.buf, &(token as i32).to_le_bytes())?;
     gpu.hip
         .memcpy_htod(&st.s.pos.buf, &(pos as i32).to_le_bytes())?;
+    // Device code outside the step can drop the captured graph (the prefill
+    // attention does when it grows its scratch): capture it again.
+    if st.graph == GraphPhase::Captured && gpu.graphs.graph_exec.is_none() {
+        st.graph = GraphPhase::Warm;
+    }
     match st.graph {
         GraphPhase::Off | GraphPhase::Cold => {
             decode_body(gpu, cfg, w, st, pos)?;
