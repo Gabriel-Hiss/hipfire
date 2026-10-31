@@ -11,6 +11,7 @@
 //! equal to llama.cpp's PTQ1_0 decoder in `lean/Ptq1`.
 
 pub mod config;
+pub mod forward;
 pub mod state;
 pub mod weights;
 
