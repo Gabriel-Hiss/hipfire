@@ -810,4 +810,94 @@ mod tests {
             );
         }
     }
+
+    /// q8_0 Bonsai cache rows (4 KV heads x 8 blocks of 34 bytes) for `n`
+    /// positions: random codes, f16 scales in [0.005, 0.05).
+    fn random_q8_cache(rng: &mut Rng, n: usize) -> Vec<u8> {
+        let mut c = vec![0u8; n * 4 * 8 * 34];
+        for blk in c.chunks_mut(34) {
+            let d = half::f16::from_f64(0.005 + 0.0225 * (rng.unit() + 1.0));
+            blk[..2].copy_from_slice(&d.to_le_bytes());
+            for b in &mut blk[2..] {
+                *b = rng.below(256) as u8;
+            }
+        }
+        c
+    }
+
+    /// The f16 value the kernel dequantizes: round(scale * code) once.
+    fn q8_value(cache: &[u8], pos: usize, kvh: usize, d: usize) -> f64 {
+        let blk = &cache[(pos * 32 + kvh * 8 + d / 32) * 34..][..34];
+        let scale = half::f16::from_le_bytes([blk[0], blk[1]]).to_f64();
+        half::f16::from_f64(scale * blk[2 + d % 32] as i8 as f64).to_f64()
+    }
+
+    /// Prefill attention equals an f64 causal softmax over the same f16 Q and
+    /// dequantized cache, for chunks at the start and deep in the cache with
+    /// one, two and four key splits, a query count that leaves a partial
+    /// 16-row block, and score scales large enough that the running max moves
+    /// past the lazy-rescale threshold. Only P is rounded to f16 on the GPU.
+    #[test]
+    fn fa_prefill_matches_f64_reference() {
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        let mut rng = Rng(0xA076_1D64_78BD_642F);
+        for (pos0, t, qscale) in [(0usize, 37usize, 0.5), (600, 37, 4.0), (1000, 70, 1.0)] {
+            let n = pos0 + t;
+            let kc = random_q8_cache(&mut rng, n);
+            let vc = random_q8_cache(&mut rng, n);
+            let q: Vec<half::f16> = (0..t * 24 * 256)
+                .map(|_| half::f16::from_f64(rng.unit() * qscale))
+                .collect();
+            let kt = gpu.upload_raw(&kc, &[kc.len()]).unwrap();
+            let vt = gpu.upload_raw(&vc, &[vc.len()]).unwrap();
+            let qt = upload_f16(&mut gpu, &q);
+            let out = gpu.zeros(&[t * 24 * 256], DType::F32).unwrap();
+            let part = gpu.zeros(&[bonsai_fa_part_len(t, 8)], DType::F32).unwrap();
+            gpu.bonsai_fa_prefill(&qt, &kt, &vt, &out, &part, pos0, t)
+                .unwrap();
+            let got = gpu.download_f32(&out).unwrap();
+            let kv = |c: &[u8]| -> Vec<f64> {
+                (0..n * 4 * 256)
+                    .map(|i| q8_value(c, i / 1024, (i / 256) % 4, i % 256))
+                    .collect()
+            };
+            let (kf, vf) = (kv(&kc), kv(&vc));
+            for r in 0..t {
+                let p = pos0 + r;
+                for h in 0..24 {
+                    let kvh = h / 6;
+                    let qr = &q[(r * 24 + h) * 256..][..256];
+                    let s: Vec<f64> = (0..=p)
+                        .map(|j| {
+                            let kr = &kf[(j * 4 + kvh) * 256..][..256];
+                            qr.iter().zip(kr).map(|(a, b)| a.to_f64() * b).sum()
+                        })
+                        .collect();
+                    let m = s.iter().cloned().fold(f64::MIN, f64::max);
+                    let w: Vec<f64> = s.iter().map(|x| (x - m).exp2()).collect();
+                    let den: f64 = w.iter().sum();
+                    let mut vmax = 0f64;
+                    for j in 0..=p {
+                        for d in 0..256 {
+                            vmax = vmax.max(vf[(j * 4 + kvh) * 256 + d].abs());
+                        }
+                    }
+                    for d in 0..256 {
+                        let want: f64 = (0..=p)
+                            .map(|j| w[j] * vf[(j * 4 + kvh) * 256 + d])
+                            .sum::<f64>()
+                            / den;
+                        let g = got[(r * 24 + h) * 256 + d] as f64;
+                        assert!(
+                            g.is_finite() && (g - want).abs() <= 2e-3 * vmax,
+                            "pos0 {pos0} row {r} head {h} dim {d}: gpu {g} want {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
