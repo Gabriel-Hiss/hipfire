@@ -621,3 +621,196 @@ extern "C" __global__ __launch_bounds__(256) void bonsai_gdn_qknorm_batch(
     d = pf_wave_sum(d);
     if (lane == 0) kq[(size_t)t * n_k + head] = d;
 }
+
+// Sum over the 32 lanes of a wave without LDS: DPP row_xmask for lane
+// distances 1, 2, 4, 8, then v_permlanex16 across the two rows of 16.
+__device__ __forceinline__ float pf_sum32(float v) {
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x161, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x162, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x164, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x168, 0xF, 0xF, false));
+    const int x = __builtin_bit_cast(int, v);
+    v += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
+    return v;
+}
+
+// Delta-net recurrence over T tokens: for each token, S <- a S + k (x) delta,
+// delta = (v - a S k) beta, out = a (S q) + delta (k q) with the old S, as in
+// ptq1.hip's gdn_rec_stage. The tokens are a chain of dependent steps, so the
+// per-step latency is the kernel's time and no memory access may sit on it:
+// a workgroup (4 waves, 32 rows of one value head, four lanes per row with 32
+// columns each, rows held in registers for the whole sequence) stages k, q, v
+// and the gates of SCAN_P tokens at a time in LDS, the next block loaded into
+// registers while the current one is processed. Per token a lane then reads
+// its k and q quarter from LDS and does ~100 FMAs plus two 4-lane DPP sums;
+// k.q comes precomputed from bonsai_gdn_qknorm_batch.
+// The gates arrive precomputed (ptq1_bf16_rows_batch with the gdn gate
+// epilogue): ab[t][h] = a, ab[t][n_v + h] = beta. Measured on gfx1100 (974
+// tokens, 48 layers): 31-34 ms alone, 39 ms in the prefill. Without block
+// staging, 58-129 ms depending on the layout (one load latency per token
+// step); with block staging but quarter-major k/q in LDS, 107 ms.
+// v rows come from the conv output (stride C, value channels at vbase).
+// Grid n_v * 4, block 128.
+#define SCAN_P 8
+extern "C" __global__ __launch_bounds__(128) void bonsai_gdn_scan_batch(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ conv, int C, int vbase,
+    const float* __restrict__ ab, int ldab, const float* __restrict__ kqd, float* __restrict__ state,
+    float* __restrict__ out, int n_v, int rep, int T)
+{
+    // Per token: k then q, float4 c of quarter r at index 4 c + r so the four
+    // lanes of a row read 64 consecutive bytes (quarter-major order put all
+    // four in one bank: 4x slower steps).
+    __shared__ float4 kqs[2][SCAN_P][64];
+    __shared__ float vs[2][SCAN_P][32];
+    __shared__ float gs[2][SCAN_P][3];  // a, beta, k.q
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int h = blockIdx.x >> 2;
+    const int rbase = (blockIdx.x & 3) * 32;
+    const int rloc = wave * 8 + (lane >> 2);
+    const int row = rbase + rloc;
+    const int qtr = lane & 3;  // columns 32 qtr .. 32 qtr + 31
+    const int kh = h / rep;
+    const int n_k = n_v / rep;
+    float* srow = state + ((size_t)h * 128 + row) * 128 + 32 * qtr;
+    float S[32];
+#pragma unroll
+    for (int c = 0; c < 8; c++) {
+        const float4 u = *(const float4*)(srow + 4 * c);
+        S[4 * c] = u.x; S[4 * c + 1] = u.y; S[4 * c + 2] = u.z; S[4 * c + 3] = u.w;
+    }
+    const float4* k4 = (const float4*)(k + (size_t)kh * 128);
+    const float4* q4 = (const float4*)(q + (size_t)kh * 128);
+    const size_t kstep = (size_t)n_k * 32;  // float4 per token
+    const float* vcol = conv + vbase + (size_t)h * 128 + rbase;
+    float* op = out + (size_t)h * 128 + row;
+    const size_t ostride = (size_t)n_v * 128;
+
+    // Staging role: 4 float4 of k/q, 2 v values and (threads < 2 SCAN_P) one
+    // gate. Token index of float4 i is t0 + (tid >> 6) + 2 i, slot tid & 63.
+    const int sk_slot = tid & 63, sk_j = tid >> 6;
+    const float4* sk_src = sk_slot < 32 ? k4 + sk_slot : q4 + (sk_slot - 32);
+    // LDS index of this float4: quarter (slot % 32) / 8, float4 (slot % 8).
+    const int sk_dst = (sk_slot & 32) + ((sk_slot & 7) << 2) + ((sk_slot >> 3) & 3);
+    float4 rk0, rk1, rk2, rk3;
+    float rv0, rv1, rg = 0.f;
+#define SCAN_LOAD(t0)                                                                              \
+    {                                                                                              \
+        rk0 = sk_src[(size_t)min((t0) + sk_j, T - 1) * kstep];                                     \
+        rk1 = sk_src[(size_t)min((t0) + sk_j + 2, T - 1) * kstep];                                 \
+        rk2 = sk_src[(size_t)min((t0) + sk_j + 4, T - 1) * kstep];                                 \
+        rk3 = sk_src[(size_t)min((t0) + sk_j + 6, T - 1) * kstep];                                 \
+        rv0 = vcol[(size_t)min((t0) + (tid >> 5), T - 1) * C + (tid & 31)];                        \
+        rv1 = vcol[(size_t)min((t0) + (tid >> 5) + 4, T - 1) * C + (tid & 31)];                    \
+        if (tid < 2 * SCAN_P) rg = ab[(size_t)min((t0) + (tid >> 1), T - 1) * ldab + (tid & 1) * n_v + h]; \
+        else if (tid < 3 * SCAN_P) rg = kqd[(size_t)min((t0) + tid - 2 * SCAN_P, T - 1) * n_k + kh];   \
+    }
+#define SCAN_STORE(b)                                                                              \
+    {                                                                                              \
+        kqs[b][sk_j][sk_dst] = rk0;                                                                \
+        kqs[b][sk_j + 2][sk_dst] = rk1;                                                            \
+        kqs[b][sk_j + 4][sk_dst] = rk2;                                                            \
+        kqs[b][sk_j + 6][sk_dst] = rk3;                                                            \
+        vs[b][tid >> 5][tid & 31] = rv0;                                                           \
+        vs[b][(tid >> 5) + 4][tid & 31] = rv1;                                                     \
+        if (tid < 2 * SCAN_P) gs[b][tid >> 1][tid & 1] = rg;                                       \
+        else if (tid < 3 * SCAN_P) gs[b][tid - 2 * SCAN_P][2] = rg;                                \
+    }
+
+    SCAN_LOAD(0);
+    SCAN_STORE(0);
+    __syncthreads();
+    for (int t0 = 0; t0 < T; t0 += SCAN_P) {
+        const int b = (t0 / SCAN_P) & 1;
+        const bool more = t0 + SCAN_P < T;
+        if (more) SCAN_LOAD(t0 + SCAN_P);
+        const int nj = min(SCAN_P, T - t0);
+        for (int j = 0; j < nj; j++) {
+            float kr[32], qr[32];
+#pragma unroll
+            for (int c = 0; c < 8; c++) {
+                const float4 kc = kqs[b][j][4 * c + qtr], qc = kqs[b][j][32 + 4 * c + qtr];
+                kr[4 * c] = kc.x; kr[4 * c + 1] = kc.y; kr[4 * c + 2] = kc.z; kr[4 * c + 3] = kc.w;
+                qr[4 * c] = qc.x; qr[4 * c + 1] = qc.y; qr[4 * c + 2] = qc.z; qr[4 * c + 3] = qc.w;
+            }
+            const float vr = vs[b][j][rloc];
+            const float a = gs[b][j][0], beta = gs[b][j][1], kqt = gs[b][j][2];
+            float sk[4] = {0.f, 0.f, 0.f, 0.f}, sq[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int c = 0; c < 32; c += 4) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    sk[i] = fmaf(S[c + i], kr[c + i], sk[i]);
+                    sq[i] = fmaf(S[c + i], qr[c + i], sq[i]);
+                }
+            }
+            float skt = (sk[0] + sk[1]) + (sk[2] + sk[3]);
+            float sqt = (sq[0] + sq[1]) + (sq[2] + sq[3]);
+            // Sums over the row's four lanes (DPP row_xmask 1, 2).
+#define PF_QUAD_SUM(v)                                                                                         \
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x161, 0xF, 0xF, false)); \
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x162, 0xF, 0xF, false))
+            PF_QUAD_SUM(skt);
+            PF_QUAD_SUM(sqt);
+#undef PF_QUAD_SUM
+            const float delta = (vr - a * skt) * beta;
+            if (qtr == 0) op[(size_t)(t0 + j) * ostride] = a * sqt + delta * kqt;
+#pragma unroll
+            for (int c = 0; c < 32; c++) S[c] = fmaf(kr[c], delta, a * S[c]);
+        }
+        if (more) SCAN_STORE(b ^ 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int c = 0; c < 8; c++) *(float4*)(srow + 4 * c) = make_float4(S[4 * c], S[4 * c + 1], S[4 * c + 2], S[4 * c + 3]);
+}
+#undef SCAN_LOAD
+#undef SCAN_STORE
+
+// Full-attention Q/K prep for T tokens (ptq1.hip's bonsai_attn_qk per token):
+// qfull per token holds per head [q (256) | gate (256)]; q is RMS-normed with
+// qn and NEOX-roped over the first n_rot dims, gate copied out; k (in place)
+// RMS-normed with kn and roped. Token t sits at position pos0 + t.
+// One wave per (head, token): grid (n_heads + n_kv_heads, T), block 32.
+extern "C" __global__ __launch_bounds__(32) void bonsai_attn_qk_batch(
+    const float* __restrict__ qfull, float* __restrict__ q, float* __restrict__ gate, float* __restrict__ k,
+    const float* __restrict__ qn, const float* __restrict__ kn, int pos0, int n_heads, int n_kv_heads,
+    int n_rot, float theta_base, float eps)
+{
+    const int hd = 256;
+    const int head = blockIdx.x, t = blockIdx.y;
+    const int lane = threadIdx.x;
+    const bool is_q = head < n_heads;
+    const int h = is_q ? head : head - n_heads;
+    qfull += (size_t)t * n_heads * 2 * hd;
+    q += (size_t)t * n_heads * hd;
+    gate += (size_t)t * n_heads * hd;
+    k += (size_t)t * n_kv_heads * hd;
+    float v[8];
+    const float* src = is_q ? qfull + (size_t)h * 2 * hd : k + (size_t)h * hd;
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) { v[j] = src[lane + 32 * j]; ss = fmaf(v[j], v[j], ss); }
+    ss = pf_wave_sum(ss);
+    const float scale = 1.0f / sqrtf(ss / (float)hd + eps);
+    const float* nw = is_q ? qn : kn;
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = v[j] * scale * nw[lane + 32 * j];
+    const float p = (float)(pos0 + t);
+    if (n_rot == 64) {
+        const int i = lane;
+        const float theta = p * powf(theta_base, -2.0f * (float)i / 64.0f);
+        const float c = cosf(theta), s = sinf(theta);
+        const float x0 = v[0], x1 = v[1];
+        v[0] = x0 * c - x1 * s;
+        v[1] = x0 * s + x1 * c;
+    }
+    float* dst = is_q ? q + (size_t)h * hd : k + (size_t)h * hd;
+#pragma unroll
+    for (int j = 0; j < 8; j++) dst[lane + 32 * j] = v[j];
+    if (is_q) {
+        const float* g = qfull + (size_t)h * 2 * hd + hd;
+        float* gd = gate + (size_t)h * hd;
+#pragma unroll
+        for (int j = 0; j < 8; j++) gd[lane + 32 * j] = g[lane + 32 * j];
+    }
+}
