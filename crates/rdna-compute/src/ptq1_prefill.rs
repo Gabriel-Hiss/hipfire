@@ -15,6 +15,7 @@ use crate::ptq1::{null, Karg, Ptq1Prep, Ptq1Seg, PTQ1_BLOCK_BYTES};
 use hip_bridge::HipResult;
 
 const MODULE: &str = "ptq1_prefill";
+
 /// Weight rows × tokens of one GEMM workgroup (`PF_BM` and `64 G` in the
 /// kernel).
 const GEMM_BM: usize = 64;
@@ -44,7 +45,15 @@ impl Gpu {
         block: [u32; 3],
         args: &[Karg],
     ) -> HipResult<()> {
-        self.ptq1_launch_in(MODULE, kernels::PTQ1_PREFILL_SRC, func, grid, block, args)
+        self.ptq1_launch_in(
+            MODULE,
+            kernels::PTQ1_PREFILL_SRC,
+            func,
+            grid,
+            block,
+            0,
+            args,
+        )
     }
 
     /// `y_s[t][row] = Σ_k x[t][k] · W_s[row][k]` (`+=` with `accumulate`)
@@ -432,6 +441,89 @@ impl Gpu {
             &args,
         )
     }
+
+    /// Causal attention of `n_tokens` queries at positions `pos0 ..` over the
+    /// q8_0 cache rows `0 .. pos0 + n_tokens` (Bonsai geometry: 24 query
+    /// heads, 4 KV heads, head dim 256). `q16` is [`Gpu::bonsai_attn_qk_batch`]'s
+    /// f16 output; `out` is f32 `[n_tokens][24][256]`. The key range is split
+    /// across workgroups and merged through `part` (f32, at least
+    /// [`bonsai_fa_part_len`]`(n_tokens, 1)` elements; more allows more splits).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bonsai_fa_prefill(
+        &mut self,
+        q16: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        part: &GpuTensor,
+        pos0: usize,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        const KT: usize = 32;
+        const KROW: usize = 528;
+        let lds = KT * KROW + 256 * (KT * 2 + 16);
+        let row = 4 * 8 * 34;
+        assert!(q16.buf.size() >= n_tokens * 24 * 256 * 2 && out.numel() >= n_tokens * 24 * 256);
+        assert!(
+            k_cache.buf.size() >= (pos0 + n_tokens) * row
+                && v_cache.buf.size() >= (pos0 + n_tokens) * row
+        );
+        let blocks = n_tokens.div_ceil(16);
+        let tiles = (pos0 + n_tokens).div_ceil(KT);
+        let splits = BFA_TARGET_WGS
+            .div_ceil(blocks * 4)
+            .min(tiles / BFA_MIN_SPLIT_TILES)
+            .min(part.numel() / bonsai_fa_part_len(n_tokens, 1))
+            .max(1);
+        let args = [
+            Karg::P(q16.buf.as_ptr()),
+            Karg::P(k_cache.buf.as_ptr()),
+            Karg::P(v_cache.buf.as_ptr()),
+            Karg::P(out.buf.as_ptr()),
+            Karg::P(part.buf.as_ptr()),
+            Karg::I(pos0 as i32),
+            Karg::I(n_tokens as i32),
+        ];
+        self.bind_thread()?;
+        self.ptq1_launch_in(
+            MODULE,
+            kernels::PTQ1_PREFILL_SRC,
+            "bonsai_fa_prefill_kt32",
+            [blocks as u32, 4, splits as u32],
+            [256, 1, 1],
+            lds as u32,
+            &args,
+        )?;
+        if splits > 1 {
+            let args = [
+                Karg::P(part.buf.as_ptr()),
+                Karg::P(out.buf.as_ptr()),
+                Karg::I(n_tokens as i32),
+                Karg::I(splits as i32),
+            ];
+            self.ptq1_prefill_launch(
+                "bonsai_fa_merge",
+                [(n_tokens * 24) as u32, 1, 1],
+                [256, 1, 1],
+                &args,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Workgroups [`Gpu::bonsai_fa_prefill`] aims for: the key splits multiply the
+/// `ceil(n_tokens / 16) * 4` base grid up to it (about 120 are resident at once
+/// on a 40-WGP gfx1100). Measured at 1024 queries, 131K context: 1 split 44.7
+/// TOPS, 2 splits 47.6, 4 splits 45.6.
+const BFA_TARGET_WGS: usize = 512;
+/// Fewest 32-key tiles one split scans.
+const BFA_MIN_SPLIT_TILES: usize = 8;
+
+/// f32 elements of the [`Gpu::bonsai_fa_prefill`] partials for `n_tokens`
+/// queries and `splits` key splits.
+pub fn bonsai_fa_part_len(n_tokens: usize, splits: usize) -> usize {
+    splits * n_tokens * 24 * 258
 }
 
 #[cfg(test)]

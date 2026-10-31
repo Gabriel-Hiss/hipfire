@@ -212,10 +212,12 @@ impl Gpu {
         block: [u32; 3],
         args: &[Karg],
     ) -> HipResult<()> {
-        self.ptq1_launch_in(MODULE, kernels::PTQ1_SRC, func, grid, block, args)
+        self.ptq1_launch_in(MODULE, kernels::PTQ1_SRC, func, grid, block, 0, args)
     }
 
-    /// Compile `func` from `src` (module `module`) on first use and launch it.
+    /// Compile `func` from `src` (module `module`) on first use and launch it
+    /// with `lds` bytes of dynamic LDS.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ptq1_launch_in(
         &mut self,
         module: &str,
@@ -223,6 +225,7 @@ impl Gpu {
         func: &str,
         grid: [u32; 3],
         block: [u32; 3],
+        lds: u32,
         args: &[Karg],
     ) -> HipResult<()> {
         self.bind_thread()?;
@@ -241,7 +244,7 @@ impl Gpu {
             .iter_mut()
             .map(|s| s as *mut u64 as *mut c_void)
             .collect();
-        self.launch_maybe_blob(func, grid, block, 0, &mut params, || {
+        self.launch_maybe_blob(func, grid, block, lds, &mut params, || {
             let mut b = hip_bridge::KernargBlob::new();
             for a in args {
                 match a {
