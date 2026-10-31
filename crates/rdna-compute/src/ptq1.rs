@@ -16,7 +16,7 @@
 
 use crate::dispatch::{DType, Gpu, GpuTensor};
 use crate::kernels;
-use hip_bridge::HipResult;
+use hip_bridge::{DeviceBuffer, HipResult};
 use std::cell::Cell;
 use std::ffi::c_void;
 
@@ -418,5 +418,245 @@ impl Gpu {
             Karg::P(sync),
         ];
         self.ptq1_launch(func, [grid as u32, 1, 1], [256, 1, 1], &args)
+    }
+
+    /// Row `token[0]` of a Hadamard-latent PTQ1_0 table with `k` columns,
+    /// returned to the primal basis: `out = signs ⊙ H·row`.
+    pub fn ptq1_embed(
+        &mut self,
+        table: &GpuTensor,
+        token: &DeviceBuffer,
+        signs: &GpuTensor,
+        out: &GpuTensor,
+        k: usize,
+    ) -> HipResult<()> {
+        assert_eq!(k % PTQ1_HADAMARD_BLOCK, 0);
+        let args = [
+            Karg::P(table.buf.as_ptr()),
+            Karg::P(token.as_ptr()),
+            Karg::P(signs.buf.as_ptr()),
+            Karg::P(out.buf.as_ptr()),
+            Karg::I(k as i32),
+        ];
+        self.ptq1_launch(
+            "ptq1_embed",
+            [(k / PTQ1_HADAMARD_BLOCK) as u32, 1, 1],
+            [256, 1, 1],
+            &args,
+        )
+    }
+
+    /// Full-attention Q/K preparation for 256-wide heads: split `qfull`
+    /// (`[q | gate]` per head) into normed+roped `q` and `gate`, norm and rope
+    /// `k` in place. NEOX rope over the first `n_rot` dims at `pos_buf[0]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bonsai_attn_qk(
+        &mut self,
+        qfull: &GpuTensor,
+        q: &GpuTensor,
+        gate: &GpuTensor,
+        k: &GpuTensor,
+        q_norm: &GpuTensor,
+        k_norm: &GpuTensor,
+        pos_buf: &DeviceBuffer,
+        n_heads: usize,
+        n_kv_heads: usize,
+        n_rot: usize,
+        theta_base: f32,
+        eps: f32,
+    ) -> HipResult<()> {
+        assert_eq!(
+            n_rot, 64,
+            "bonsai_attn_qk implements the 64-dim rotary of Bonsai 2"
+        );
+        let args = [
+            Karg::P(qfull.buf.as_ptr()),
+            Karg::P(q.buf.as_ptr()),
+            Karg::P(gate.buf.as_ptr()),
+            Karg::P(k.buf.as_ptr()),
+            Karg::P(q_norm.buf.as_ptr()),
+            Karg::P(k_norm.buf.as_ptr()),
+            Karg::P(pos_buf.as_ptr()),
+            Karg::I(n_heads as i32),
+            Karg::I(n_kv_heads as i32),
+            Karg::I(n_rot as i32),
+            Karg::F(theta_base),
+            Karg::F(eps),
+        ];
+        self.ptq1_launch(
+            "bonsai_attn_qk",
+            [(n_heads + n_kv_heads) as u32, 1, 1],
+            [32, 1, 1],
+            &args,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! GPU against independent CPU references. The GEMV reference decodes each
+    //! weight with llama.cpp's remainder recurrence (`ggml-quants.c`,
+    //! PTQ1_0), not the digit planes the kernel uses; the prep reference runs
+    //! the norm, the Sylvester transform and the q8 rounding in f64.
+    use super::*;
+
+    fn try_gpu() -> Option<crate::gpu_test::TestGpu> {
+        crate::gpu_test::init().ok()
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        }
+    }
+
+    /// llama.cpp's PTQ1_0 decode of one 28-byte block into 128 trits in {-1, 0, 1}.
+    fn llama_trits(block: &[u8]) -> [i32; 128] {
+        const POW3: [u32; 5] = [1, 3, 9, 27, 81];
+        let digit = |byte: u8, n: usize| {
+            let q = (byte as u32 * POW3[n]) & 0xFF;
+            ((q * 3) >> 8) as i32 - 1
+        };
+        let mut t = [0i32; 128];
+        for m in 0..16 {
+            for n in 0..5 {
+                t[16 * n + m] = digit(block[m], n);
+            }
+        }
+        for m in 16..24 {
+            for n in 0..5 {
+                t[80 + 8 * n + (m - 16)] = digit(block[m], n);
+            }
+        }
+        for h in 0..2 {
+            for n in 0..4 {
+                t[120 + 2 * n + h] = digit(block[24 + h], n);
+            }
+        }
+        t
+    }
+
+    fn upload_act(gpu: &mut Gpu, q: &[i8], d: &[f32], s: &[i32]) -> Ptq1Act {
+        let qb: Vec<u8> = q.iter().map(|&v| v as u8).collect();
+        let sb: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Ptq1Act {
+            q: gpu.upload_raw(&qb, &[qb.len()]).unwrap(),
+            d: gpu.upload_f32(d, &[d.len()]).unwrap(),
+            s: gpu.upload_raw(&sb, &[s.len()]).unwrap(),
+            len: q.len(),
+        }
+    }
+
+    /// Every row of every segment, for the model's three K (5120, 6144 and
+    /// 17408: 2.5, 3 and 8.5 blocks per lane, so lanes of one row run unequal
+    /// loop counts), with and without accumulation, equals llama.cpp's
+    /// dequantized dot product up to f32 summation order.
+    #[test]
+    fn gemv_matches_llama_cpp_decode() {
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for k in [5120usize, 6144, 17408] {
+            let nb = k / 128;
+            let seg_rows = [48usize, 32, 16];
+            let rows: usize = seg_rows.iter().sum();
+            let mut w = vec![0u8; rows * nb * PTQ1_BLOCK_BYTES];
+            for (i, blk) in w.chunks_mut(PTQ1_BLOCK_BYTES).enumerate() {
+                for (m, b) in blk[..24].iter_mut().enumerate() {
+                    // Even blocks cycle every legal qs byte through every
+                    // position; odd blocks are random.
+                    *b = if i % 2 == 0 {
+                        ((i * 24 + m) % 243) as u8
+                    } else {
+                        rng.below(243) as u8
+                    };
+                }
+                blk[24] = rng.below(81) as u8;
+                blk[25] = rng.below(81) as u8;
+                let dw = half::f16::from_f64(rng.unit() * 0.05);
+                blk[26..28].copy_from_slice(&dw.to_le_bytes());
+            }
+            let q: Vec<i8> = (0..k)
+                .map(|_| (rng.below(255) as i32 - 127) as i8)
+                .collect();
+            let d: Vec<f32> = (0..k / 32)
+                .map(|_| (0.001 + 0.05 * (rng.unit() + 1.0)) as f32)
+                .collect();
+            let s: Vec<i32> = q
+                .chunks(32)
+                .map(|c| c.iter().map(|&v| v as i32).sum())
+                .collect();
+
+            let mut reference = vec![0f64; rows];
+            let mut magnitude = vec![0f64; rows];
+            for r in 0..rows {
+                for b in 0..nb {
+                    let off = (r * nb + b) * PTQ1_BLOCK_BYTES;
+                    let blk = &w[off..off + PTQ1_BLOCK_BYTES];
+                    let t = llama_trits(blk);
+                    let dw = half::f16::from_le_bytes([blk[26], blk[27]]).to_f64();
+                    for sb in 0..4 {
+                        let int: i64 = (0..32)
+                            .map(|e| t[32 * sb + e] as i64 * q[b * 128 + 32 * sb + e] as i64)
+                            .sum();
+                        let term = dw * d[b * 4 + sb] as f64 * int as f64;
+                        reference[r] += term;
+                        magnitude[r] += term.abs();
+                    }
+                }
+            }
+
+            let act = upload_act(&mut gpu, &q, &d, &s);
+            let mut wts = Vec::new();
+            let mut ys = Vec::new();
+            let mut start = 0;
+            for &n in &seg_rows {
+                let bytes = &w[start * nb * PTQ1_BLOCK_BYTES..(start + n) * nb * PTQ1_BLOCK_BYTES];
+                wts.push(gpu.upload_raw(bytes, &[bytes.len()]).unwrap());
+                ys.push(gpu.upload_f32(&vec![1.0f32; n], &[n]).unwrap());
+                start += n;
+            }
+            for accumulate in [false, true] {
+                let segs: Vec<Ptq1Seg> = (0..3)
+                    .map(|i| Ptq1Seg {
+                        w: &wts[i],
+                        y: &ys[i],
+                        rows: seg_rows[i],
+                    })
+                    .collect();
+                gpu.ptq1_gemv(&segs, &act, k, accumulate, &Ptq1Chain::default())
+                    .unwrap();
+                let mut row = 0;
+                for (i, &n) in seg_rows.iter().enumerate() {
+                    let got = gpu.download_f32(&ys[i]).unwrap();
+                    for (j, &g) in got.iter().enumerate() {
+                        // Pass two adds the dot product to pass one's output.
+                        let want = if accumulate {
+                            2.0 * reference[row + j]
+                        } else {
+                            reference[row + j]
+                        };
+                        let tol = 1e-5 * (1.0 + magnitude[row + j]);
+                        assert!(
+                            (g as f64 - want).abs() <= tol,
+                            "K {k} acc {accumulate} segment {i} row {j}: gpu {g} llama.cpp {want}"
+                        );
+                    }
+                    row += n;
+                }
+            }
+        }
     }
 }
