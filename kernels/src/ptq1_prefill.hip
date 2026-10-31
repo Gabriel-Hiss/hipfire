@@ -318,3 +318,306 @@ PF_GEMM_KERNEL(ptq1_gemm_f16_t64, 1)
     }
 PF_GEMM_SWIGLU_KERNEL(ptq1_gemm_swiglu_f16, 4)
 PF_GEMM_SWIGLU_KERNEL(ptq1_gemm_swiglu_f16_t64, 1)
+
+// ---------------------------------------------------------------------------
+// Batched helpers. Every kernel below handles T tokens at once; token t of a
+// [T][n] tensor starts at t * n. The arithmetic is the decode path's
+// (ptq1.hip), applied per token.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float pf_wave_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o);
+    return v;
+}
+
+// Normalized Sylvester-Hadamard transform of one 1024-block held as v[j] =
+// element t + 256 j of the block by thread t of a 256-thread workgroup,
+// without the 1/32 factor.
+__device__ __forceinline__ void pf_hadamard_1024(float (&v)[4], float* lds) {
+    const int t = threadIdx.x;
+#pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float o = __shfl_xor(v[j], s);
+            v[j] = (t & s) ? (o - v[j]) : (v[j] + o);
+        }
+    }
+#pragma unroll
+    for (int s = 32; s < 256; s <<= 1) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) lds[t + 256 * j] = v[j];
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float o = lds[(t ^ s) + 256 * j];
+            v[j] = (t & s) ? (o - v[j]) : (v[j] + o);
+        }
+        __syncthreads();
+    }
+    { float a = v[0], b = v[1]; v[0] = a + b; v[1] = a - b; a = v[2]; b = v[3]; v[2] = a + b; v[3] = a - b; }
+    { float a = v[0], b = v[2]; v[0] = a + b; v[2] = a - b; a = v[1]; b = v[3]; v[1] = a + b; v[3] = a - b; }
+}
+
+// Token embeddings: out[t] = signs * (H z) / 32 per 1024 block, z the
+// dequantized row tokens[t] of the Hadamard-latent table. Grid (K / 1024, T).
+__device__ __forceinline__ float pf_elem(const uint8_t* __restrict__ blk, int e) {
+    int byte, n;
+    if (e < 80) { byte = e & 15; n = e >> 4; }
+    else if (e < 120) { byte = 16 + ((e - 80) & 7); n = (e - 80) >> 3; }
+    else { byte = 24 + ((e - 120) & 1); n = (e - 120) >> 1; }
+    const uint32_t pow3[5] = {1u, 3u, 9u, 27u, 81u};
+    const uint32_t q = (blk[byte] * pow3[n]) & 0xFFu;
+    const int t = (int)((q * 3u) >> 8) - 1;
+    const float d = (float)__builtin_bit_cast(_Float16, (unsigned short)(blk[26] | (blk[27] << 8)));
+    return (float)t * d;
+}
+
+extern "C" __global__ __launch_bounds__(256) void ptq1_embed_batch(
+    const uint8_t* __restrict__ table, const int* __restrict__ tokens, const float* __restrict__ signs,
+    float* __restrict__ out, int K)
+{
+    __shared__ float lds[1024];
+    const int t = threadIdx.x, base = blockIdx.x * 1024;
+    const uint8_t* row = table + (size_t)tokens[blockIdx.y] * (size_t)(K >> 7) * 28;
+    out += (size_t)blockIdx.y * K;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const int i = base + t + 256 * j;
+        v[j] = pf_elem(row + (size_t)(i >> 7) * 28, i & 127);
+    }
+    pf_hadamard_1024(v, lds);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const int i = base + t + 256 * j;
+        out[i] = v[j] * (1.0f / 32.0f) * signs[i];
+    }
+}
+
+// Activation prep for the prefill GEMM, one 1024-block of one token per
+// workgroup (grid (K / 1024, T)): v = op(x, x2) as in ptq1.hip, optionally
+// stored to vout, then signs, H / 32 and fp16 into out, fragment-tiled for
+// ptq1_gemm_f16 (pf_xtile_index).
+//   mode 0: x                              mode 1: rmsnorm(x over all K) * w
+//   mode 2: silu(x) * x2                   mode 3: rmsnorm(x per 128-wide head) * w[i % 128] * silu(x2)
+//   mode 4: x * sigmoid(x2)
+extern "C" __global__ __launch_bounds__(256) void ptq1_prep_f16(
+    const float* __restrict__ x, const float* __restrict__ x2, const float* __restrict__ nw,
+    const float* __restrict__ signs, float* __restrict__ vout, _Float16* __restrict__ out, int K, float eps, int mode)
+{
+    __shared__ float red[8];
+    __shared__ float hred[8][4];
+    __shared__ float lds[1024];
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
+    const int base = blockIdx.x * 1024;
+    const size_t tok = (size_t)blockIdx.y * K;
+    x += tok;
+    if (x2) x2 += tok;
+    if (vout) vout += tok;
+    float xo[4], a2[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const int i = base + t + 256 * j;
+        xo[j] = x[i];
+        a2[j] = mode == 1 ? nw[i] : (x2 ? x2[i] : 0.0f);
+    }
+    float v[4];
+    if (mode == 0) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) v[j] = xo[j];
+    } else if (mode == 1) {
+        const float4* x4 = (const float4*)x;
+        float ss = 0.f;
+#pragma unroll 4
+        for (int i = t; i < (K >> 2); i += 256) {
+            const float4 u = x4[i];
+            ss = fmaf(u.x, u.x, fmaf(u.y, u.y, fmaf(u.z, u.z, fmaf(u.w, u.w, ss))));
+        }
+        ss = pf_wave_sum(ss);
+        if (lane == 0) red[wave] = ss;
+        __syncthreads();
+        float tot = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) tot += red[i];
+        const float scale = 1.0f / sqrtf(tot / (float)K + eps);
+#pragma unroll
+        for (int j = 0; j < 4; j++) v[j] = xo[j] * scale * a2[j];
+    } else if (mode == 3) {
+        float ss[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) ss[j] = pf_wave_sum(xo[j] * xo[j]);
+        if (lane == 0) {
+#pragma unroll
+            for (int j = 0; j < 4; j++) hred[wave][j] = ss[j];
+        }
+        __syncthreads();
+        const int h0 = (wave >> 2) << 2;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float tot = hred[h0][j] + hred[h0 + 1][j] + hred[h0 + 2][j] + hred[h0 + 3][j];
+            const float scale = 1.0f / sqrtf(tot / 128.0f + eps);
+            const float z = a2[j];
+            v[j] = xo[j] * scale * nw[(t + 256 * j) & 127] * (z / (1.0f + expf(-z)));
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float a = xo[j];
+            if (mode == 2) v[j] = (a / (1.0f + expf(-a))) * a2[j];
+            else v[j] = a * (1.0f / (1.0f + expf(-a2[j])));
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const int i = base + t + 256 * j;
+        if (vout) vout[i] = v[j];
+        v[j] *= signs[i];
+    }
+    pf_hadamard_1024(v, lds);
+#pragma unroll
+    for (int j = 0; j < 4; j++) out[pf_xtile_index(blockIdx.y, base + t + 256 * j, K)] = (_Float16)(v[j] * (1.0f / 32.0f));
+}
+
+// bf16 rows against f32 activations for T tokens: y[t][r] = Wb[r] . x[t].
+// One wave per 4 rows and 16 tokens (each activation load feeds 4 rows); lanes
+// cover K, 8 elements per step. Grid (ceil(rows / 32), ceil(T / 16)),
+// K % 256 == 0. Measured on gfx1100 (974 tokens, 48 layers): one row per wave
+// took 25-28 ms.
+extern "C" __global__ __launch_bounds__(256) void ptq1_bf16_rows_batch(
+    const uint16_t* __restrict__ wb, const float* __restrict__ x, float* __restrict__ y, int rows, int K, int T,
+    int ldy, const float* __restrict__ dt_bias, const float* __restrict__ ssm_a, int n_v)
+{
+    const int lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 4;
+    const int t0 = blockIdx.y * 16;
+    if (r0 >= rows) return;
+    float acc[4][16];
+#pragma unroll
+    for (int r = 0; r < 4; r++)
+#pragma unroll
+        for (int i = 0; i < 16; i++) acc[r][i] = 0.0f;
+    for (int k = lane * 8; k < K; k += 256) {
+        float wv[4][8];
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int row = min(r0 + r, rows - 1);
+            const uint4 p = *(const uint4*)(wb + (size_t)row * K + k);
+            wv[r][0] = __uint_as_float(p.x << 16); wv[r][1] = __uint_as_float(p.x & 0xFFFF0000u);
+            wv[r][2] = __uint_as_float(p.y << 16); wv[r][3] = __uint_as_float(p.y & 0xFFFF0000u);
+            wv[r][4] = __uint_as_float(p.z << 16); wv[r][5] = __uint_as_float(p.z & 0xFFFF0000u);
+            wv[r][6] = __uint_as_float(p.w << 16); wv[r][7] = __uint_as_float(p.w & 0xFFFF0000u);
+        }
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            const int tok = min(t0 + i, T - 1);
+            const float4 a = *(const float4*)(x + (size_t)tok * K + k);
+            const float4 b = *(const float4*)(x + (size_t)tok * K + k + 4);
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                float s = acc[r][i];
+                s = fmaf(wv[r][0], a.x, s); s = fmaf(wv[r][1], a.y, s); s = fmaf(wv[r][2], a.z, s);
+                s = fmaf(wv[r][3], a.w, s); s = fmaf(wv[r][4], b.x, s); s = fmaf(wv[r][5], b.y, s);
+                s = fmaf(wv[r][6], b.z, s); s = fmaf(wv[r][7], b.w, s);
+                acc[r][i] = s;
+            }
+        }
+    }
+    // Delta-net gate epilogue (dt_bias non-null): rows [0, n_v) are alpha and
+    // become a = exp(softplus(alpha + dt_bias) * ssm_a), rows [n_v, 2 n_v)
+    // are beta and become sigmoid(beta), as gdn_rec_stage computes them.
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+        const int row = r0 + r;
+        if (row >= rows) break;
+        float g_dt = 0.f, g_a = 0.f;
+        if (dt_bias && row < n_v) { g_dt = dt_bias[row]; g_a = ssm_a[row]; }
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            float s = pf_wave_sum(acc[r][i]);
+            if (dt_bias) {
+                if (row < n_v) {
+                    const float g = s + g_dt;
+                    const float sp = g > 20.0f ? g : (g < -20.0f ? expf(g) : log1pf(expf(g)));
+                    s = expf(sp * g_a);
+                } else {
+                    s = 1.0f / (1.0f + expf(-s));
+                }
+            }
+            if (lane == 0 && t0 + i < T) y[(size_t)(t0 + i) * ldy + row] = s;
+        }
+    }
+}
+
+// Delta-net causal conv4 + silu over T tokens. Output t reads only the raw
+// inputs t - 3 .. t (the ring s0 = x(-1), s1 = x(-2), s2 = x(-3) stands in
+// before the first token), so tokens are independent: one thread per channel
+// and 16 tokens. Only the first token block reads the old ring, so it also
+// stores the new one (the last three raw inputs). Measured on gfx1100 (974
+// tokens, 48 layers): one thread per channel over all tokens took 19 ms.
+// Grid (ceil(C / 256), ceil(T / 16)).
+extern "C" __global__ __launch_bounds__(256) void bonsai_gdn_conv_batch(
+    const float* __restrict__ qkv, const float* __restrict__ conv_w, float* __restrict__ conv_state,
+    float* __restrict__ out, int C, int T)
+{
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C) return;
+    const int t0 = blockIdx.y * 16;
+    const float4 wc = *(const float4*)(conv_w + (size_t)c * 4);
+    float* st = conv_state + (size_t)c * 3;
+    // x(t) for t in [-3, T): qkv row t, or ring entry -1 - t before the first token.
+    float o1 = 0.f, o2 = 0.f, o3 = 0.f;
+    if (t0 == 0) { o1 = st[0]; o2 = st[1]; o3 = st[2]; }
+    auto raw = [&](int t) { return t >= 0 ? qkv[(size_t)t * C + c] : (t == -1 ? o1 : (t == -2 ? o2 : o3)); };
+    float s2 = raw(t0 - 3), s1 = raw(t0 - 2), s0 = raw(t0 - 1);
+    const int t1 = min(t0 + 16, T);
+    for (int t = t0; t < t1; t++) {
+        const float x = qkv[(size_t)t * C + c];
+        const float y = wc.w * x + wc.z * s0 + wc.y * s1 + wc.x * s2;
+        s2 = s1; s1 = s0; s0 = x;
+        out[(size_t)t * C + c] = y / (1.0f + expf(-y));
+    }
+    if (t0 == 0) {
+        const float r0 = raw(T - 1), r1 = raw(T - 2), r2 = raw(T - 3);
+        st[0] = r0; st[1] = r1; st[2] = r2;
+    }
+}
+
+// L2 norm of the q and k heads of every token (q also * 1/sqrt(128)), from the
+// conv output [T][C] (q heads first, then k heads) into q and k [T][n_k][128],
+// and kq[t][j] = q_j . k_j of the normalized heads (the recurrence's k.q, the
+// same for every state row of the head). One wave per (head, token): grid
+// (n_k / 8, T).
+extern "C" __global__ __launch_bounds__(256) void bonsai_gdn_qknorm_batch(
+    const float* __restrict__ conv, float* __restrict__ q, float* __restrict__ k, float* __restrict__ kq, int n_k,
+    int C, float eps)
+{
+    const int lane = threadIdx.x & 31;
+    const int head = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int t = blockIdx.y;
+    if (head >= n_k) return;
+    const float* qs = conv + (size_t)t * C + (size_t)head * 128;
+    const float* ks = qs + (size_t)n_k * 128;
+    float qv[4], kv[4], qq = 0.f, kk = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        qv[j] = qs[lane + 32 * j];
+        kv[j] = ks[lane + 32 * j];
+        qq = fmaf(qv[j], qv[j], qq);
+        kk = fmaf(kv[j], kv[j], kk);
+    }
+    const float qscale = rsqrtf(pf_wave_sum(qq) + eps) * 0.08838834764831845f;
+    const float kscale = rsqrtf(pf_wave_sum(kk) + eps);
+    float* qd = q + ((size_t)t * n_k + head) * 128;
+    float* kd = k + ((size_t)t * n_k + head) * 128;
+    float d = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const float a = qv[j] * qscale, b = kv[j] * kscale;
+        qd[lane + 32 * j] = a;
+        kd[lane + 32 * j] = b;
+        d = fmaf(a, b, d);
+    }
+    d = pf_wave_sum(d);
+    if (lane == 0) kq[(size_t)t * n_k + head] = d;
+}
