@@ -604,13 +604,30 @@ const Q8_DECODE_GQA_GFX1151: DecodeGqaPair = DecodeGqaPair {
     grid_y_cap: 512,
 };
 
-/// gfx1100 Q8_0 gated-AWQ decode attention through the GQA-shared tile and
-/// the load-ahead reduce (default on; `HIPFIRE_GFX1100_DECODE_ATTN_GQA=0`
-/// restores `attention_flash_q8_0_tile` +
-/// `attention_flash_q8_0_reduce_gated_mq_rotate_awq_gfx1100`). Both pairs
-/// write byte-identical partials and output. The tile's geometry is
-/// compile-time: head_dim 256, GQA group 6, tile 128, full causal (H2 decode).
-/// The reduce keeps 2 * max_tiles f32 of dynamic LDS.
+/// gfx1100 twin of [`Q8_DECODE_GQA_GFX1151`] for ungated decode attention: the
+/// gfx1100 GQA-shared tile (the gated-AWQ route's) with the head-dim-split
+/// reduce (portable HIP, byte-identical to `attention_flash_q8_0_reduce`).
+/// Same admission as the gated route ([`q8_decode_attn_gqa_gfx1100_admitted`]).
+const Q8_DECODE_GQA_GFX1100: DecodeGqaPair = DecodeGqaPair {
+    tile_module: "attention_flash_q8_0_tile_gqa_gfx1100",
+    tile: "attention_flash_q8_0_tile_gqa_gfx1100",
+    tile_src: kernels::ATTENTION_FLASH_Q8_0_TILE_GQA_GFX1100_SRC,
+    reduce: "attention_flash_reduce_dsplit_gfx1151",
+    reduce_src: kernels::ATTENTION_FLASH_REDUCE_DSPLIT_GFX1151_SRC,
+    grid_y_cap: Q8_DECODE_GQA_GFX1100_TILE_GRID_Y_CAP,
+};
+
+/// gfx1100 Q8_0 decode attention through the GQA-shared tile (default on;
+/// `HIPFIRE_GFX1100_DECODE_ATTN_GQA=0` restores `attention_flash_q8_0_tile`).
+/// Gated-AWQ callers pair it with the load-ahead reduce (the reference is
+/// `attention_flash_q8_0_reduce_gated_mq_rotate_awq_gfx1100`), ungated ones
+/// with the head-dim-split reduce ([`Q8_DECODE_GQA_GFX1100`]; the reference is
+/// `attention_flash_q8_0_reduce`). Both pairs write byte-identical partials
+/// and output to their references. The tile's geometry is compile-time:
+/// head_dim 256, GQA group 6, tile 128, full causal (H2 decode). The
+/// load-ahead reduce keeps 2 * max_tiles f32 of dynamic LDS. Measured on
+/// gfx1100 for the ungated pair (Bonsai, 24/4 heads): 26.4 against 46.9 ms of
+/// attention per token at 262K context (16 layers).
 fn q8_decode_attn_gqa_gfx1100_admitted(
     gpu: &Gpu,
     n_heads: usize,
@@ -12004,6 +12021,30 @@ impl Gpu {
         {
             return self.attention_flash_decode_gqa_pair(
                 &Q8_DECODE_GQA_GFX1151,
+                q,
+                k_cache,
+                v_cache,
+                out,
+                pos_buf,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                max_seq,
+                partials,
+                tile_size,
+                max_tiles,
+                launch_tiles,
+            );
+        }
+
+        if output_gate.is_none()
+            && !gemma_tiles
+            && q8_decode_attn_gqa_gfx1100_admitted(
+                self, n_heads, n_kv_heads, head_dim, tile_size, max_tiles, window,
+            )
+        {
+            return self.attention_flash_decode_gqa_pair(
+                &Q8_DECODE_GQA_GFX1100,
                 q,
                 k_cache,
                 v_cache,
