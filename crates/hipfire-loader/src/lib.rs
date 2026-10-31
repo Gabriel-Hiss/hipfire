@@ -1736,16 +1736,22 @@ fn resolve_chat_template_overrides(model_path: &str) -> Option<(String, String)>
             }
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    // Unix keeps `$HOME/.hipfire/templates`; native Windows processes have no
+    // HOME, so the per-model directory lives under the hipfire home there.
+    #[cfg(not(windows))]
+    let templates = std::env::var_os("HOME")
+        .map(|home| std::path::Path::new(&home).join(".hipfire").join("templates"));
+    #[cfg(windows)]
+    let templates = hipfire_config::hipfire_home()
+        .ok()
+        .map(|home| home.join("templates"));
+    if let Some(templates) = templates {
         let basename = std::path::Path::new(model_path)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
         if !basename.is_empty() {
-            let per_model = std::path::Path::new(&home)
-                .join(".hipfire")
-                .join("templates")
-                .join(format!("{basename}.j2"));
+            let per_model = templates.join(format!("{basename}.j2"));
             if per_model.is_file() {
                 match std::fs::read_to_string(&per_model) {
                     Ok(s) => {
