@@ -1579,6 +1579,9 @@ pub(crate) fn detach_serve(paths: &Paths, args: &ServeArgs, host: &str, port: u1
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    #[cfg(windows)]
+    let mut child = windows_detach::spawn(&mut command).context("failed to detach native serve")?;
+    #[cfg(not(windows))]
     let mut child = command.spawn().context("failed to detach native serve")?;
     let child_pid = u64::from(child.id());
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1638,6 +1641,60 @@ pub(crate) fn detach_serve(paths: &Paths, args: &ServeArgs, host: &str, port: u1
         child.id(),
         log_path.display()
     )
+}
+
+/// A Windows child stays tied to its launcher unless told otherwise: it shares
+/// the console (a Ctrl+C there reaches it), it is killed with the launcher's
+/// job object (terminals and agent harnesses run commands in kill-on-close
+/// jobs), and `CreateProcess` hands it every inheritable handle — including
+/// the pipe a caller reads our stdout from, so `hipfire serve -d | tail` would
+/// wait for the server to exit.
+#[cfg(windows)]
+mod windows_detach {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const STD_HANDLES: [u32; 3] = [
+        -10i32 as u32, // STD_INPUT_HANDLE
+        -11i32 as u32, // STD_OUTPUT_HANDLE
+        -12i32 as u32, // STD_ERROR_HANDLE
+    ];
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut core::ffi::c_void;
+        fn SetHandleInformation(handle: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+
+    pub(super) fn spawn(command: &mut Command) -> std::io::Result<Child> {
+        for which in STD_HANDLES {
+            // SAFETY: GetStdHandle has no preconditions; a null or invalid
+            // handle makes SetHandleInformation fail, which is ignored (the
+            // handle then cannot be inherited anyway).
+            unsafe {
+                let handle = GetStdHandle(which);
+                if !handle.is_null() {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+        let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        match command
+            .creation_flags(base | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+        {
+            // The launcher's job forbids breakaway: stay in it rather than fail.
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                command.creation_flags(base).spawn()
+            }
+            result => result,
+        }
+    }
 }
 
 /// Most specific failure reason this run wrote to serve.log after byte
