@@ -7582,6 +7582,11 @@ pub const DEQUANT_TQ2G128_TO_F16_SRC: &str =
 pub const DEQUANT_BQ1G128_TO_F16_SRC: &str =
     include_str!("../../../kernels/src/dequant_bq1g128_to_f16.hip");
 
+/// PTQ1_0 (PrismML ternary, group 128): decode GEMV on the GGUF block bytes,
+/// Hadamard activation prep, latent embedding lookup and the Bonsai 2 helpers.
+/// The arithmetic is proven against llama.cpp's decoder in `lean/Ptq1`.
+pub const PTQ1_SRC: &str = include_str!("../../../kernels/src/ptq1.hip");
+
 /// TQ2-G128 GEMV: correctness-first FP decode GEMV for PrismML Q2_0 ternary.
 /// Mirrors GEMV_HFQ2G128_SRC's layout/reduction, swapping the affine
 /// [f32 scale][f32 zero][32B codes] (40B) block for the ternary
