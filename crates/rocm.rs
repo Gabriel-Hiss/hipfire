@@ -3,13 +3,30 @@
 #![allow(dead_code)]
 
 pub fn root() -> std::path::PathBuf {
+    // The Windows HIP SDK sets HIP_PATH (`C:\Program Files\AMD\ROCm\<ver>\`).
+    let windows_sdk = if cfg!(windows) {
+        std::env::var_os("HIP_PATH")
+    } else {
+        None
+    };
     std::env::var_os("ROCM_PATH")
+        .or(windows_sdk)
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/opt/rocm"))
 }
 
+/// LLVM tool directory inside a ROCm root: `lib/llvm/bin` on Linux, `bin` in
+/// the Windows HIP SDK.
+pub fn llvm_bin(root: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        root.join("bin")
+    } else {
+        root.join("lib/llvm/bin")
+    }
+}
+
 pub fn llvm(tool: &str) -> std::path::PathBuf {
-    root().join("lib/llvm/bin").join(tool)
+    llvm_bin(&root()).join(format!("{tool}{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// Compiler major used to key foreign-code oracle fixtures.

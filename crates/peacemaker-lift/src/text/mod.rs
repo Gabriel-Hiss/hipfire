@@ -35,11 +35,17 @@ pub(crate) mod support {
     }
 
     pub(crate) fn toolchain() -> Result<Option<Toolchain>, String> {
-        const BIN: &str = "lib/llvm/bin";
+        let tools = |root: &std::path::Path| {
+            let bin = super::rocm::llvm_bin(root);
+            let exe = std::env::consts::EXE_SUFFIX;
+            (
+                bin.join(format!("llvm-objdump{exe}")),
+                bin.join(format!("llvm-mc{exe}")),
+            )
+        };
         if let Ok(root) = std::env::var("PEACEMAKER_ROCM") {
             let root = PathBuf::from(root);
-            let objdump = root.join(BIN).join("llvm-objdump");
-            let mc = root.join(BIN).join("llvm-mc");
+            let (objdump, mc) = tools(&root);
             if !objdump.is_file() || !mc.is_file() {
                 return Err(format!(
                     "PEACEMAKER_ROCM={} does not hold llvm-objdump/llvm-mc",
@@ -54,8 +60,7 @@ pub(crate) mod support {
             return Ok(None);
         }
         let root = super::rocm::root();
-        let objdump = root.join(BIN).join("llvm-objdump");
-        let mc = root.join(BIN).join("llvm-mc");
+        let (objdump, mc) = tools(&root);
         if objdump.is_file() && mc.is_file() {
             return Ok(Some(Toolchain { objdump, mc }));
         }

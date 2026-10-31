@@ -40,14 +40,16 @@ pub struct Toolchain {
 impl Default for Toolchain {
     fn default() -> Self {
         let root = rocm::root();
-        let llvm = root.join("lib/llvm/bin");
+        let tool = |name: &str| {
+            rocm::llvm_bin(&root).join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+        };
         Self {
-            llvm_mc: llvm.join("llvm-mc"),
-            linker: llvm.join("ld.lld"),
-            bundler: llvm.join("clang-offload-bundler"),
-            objdump: llvm.join("llvm-objdump"),
-            readobj: llvm.join("llvm-readobj"),
-            hipcc: root.join("bin/hipcc"),
+            llvm_mc: tool("llvm-mc"),
+            linker: tool("ld.lld"),
+            bundler: tool("clang-offload-bundler"),
+            objdump: tool("llvm-objdump"),
+            readobj: tool("llvm-readobj"),
+            hipcc: root.join(if cfg!(windows) { "bin/hipcc.exe" } else { "bin/hipcc" }),
             host_target: crate::native::DEFAULT_HOST_TARGET.into(),
             require_objdump: false,
         }
