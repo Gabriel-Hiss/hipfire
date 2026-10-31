@@ -659,4 +659,219 @@ mod tests {
             }
         }
     }
+
+    /// f64 reference of prep mode `op`: returns (v, u) with v the value before
+    /// the signs and u the rotated value before quantization.
+    fn prep_reference(
+        op: u8,
+        x: &[f64],
+        x2: &[f64],
+        nw: &[f64],
+        signs: &[f64],
+        eps: f64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let k = x.len();
+        let silu = |a: f64| a / (1.0 + (-a).exp());
+        let v: Vec<f64> = match op {
+            1 => {
+                let scale = 1.0 / (x.iter().map(|a| a * a).sum::<f64>() / k as f64 + eps).sqrt();
+                (0..k).map(|i| x[i] * scale * nw[i]).collect()
+            }
+            2 => (0..k).map(|i| silu(x[i]) * x2[i]).collect(),
+            3 => (0..k)
+                .map(|i| {
+                    let h = i / 128 * 128;
+                    let ss: f64 = x[h..h + 128].iter().map(|a| a * a).sum();
+                    x[i] / (ss / 128.0 + eps).sqrt() * nw[i % 128] * silu(x2[i])
+                })
+                .collect(),
+            _ => (0..k).map(|i| x[i] / (1.0 + (-x2[i]).exp())).collect(),
+        };
+        let mut u: Vec<f64> = (0..k).map(|i| v[i] * signs[i]).collect();
+        for blk in u.chunks_mut(PTQ1_HADAMARD_BLOCK) {
+            let mut h = 1;
+            while h < blk.len() {
+                for i in (0..blk.len()).step_by(2 * h) {
+                    for j in i..i + h {
+                        let (a, b) = (blk[j], blk[j + h]);
+                        blk[j] = a + b;
+                        blk[j + h] = a - b;
+                    }
+                }
+                h *= 2;
+            }
+            for e in blk.iter_mut() {
+                *e /= 32.0;
+            }
+        }
+        (v, u)
+    }
+
+    /// The q8 activation must match the f64 reference: scales within 1e-5,
+    /// values within one step (a different rounding on a tie), and per-group
+    /// sums exact for the values the GEMV reads.
+    fn check_act(gpu: &mut Gpu, act: &Ptq1Act, u_ref: &[f64], what: &str) {
+        let q: Vec<i8> = gpu
+            .download_raw_bytes(&act.q)
+            .unwrap()
+            .iter()
+            .map(|&b| b as i8)
+            .collect();
+        let d = gpu.download_f32(&act.d).unwrap();
+        let s: Vec<i32> = gpu
+            .download_raw_bytes(&act.s)
+            .unwrap()
+            .chunks(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for g in 0..act.len / 32 {
+            let grp = &u_ref[32 * g..32 * g + 32];
+            let d_ref = grp.iter().fold(0f64, |m, a| m.max(a.abs())) / 127.0;
+            assert!(
+                (d[g] as f64 - d_ref).abs() <= 1e-5 * d_ref,
+                "{what} d[{g}]: gpu {} ref {d_ref}",
+                d[g]
+            );
+            let mut sum = 0i32;
+            for (e, &u) in grp.iter().enumerate() {
+                let qg = q[32 * g + e] as i32;
+                let q_ref = if d_ref == 0.0 {
+                    0
+                } else {
+                    (u / d_ref).round() as i32
+                };
+                assert!(
+                    (qg - q_ref).abs() <= 1,
+                    "{what} q[{}]: gpu {qg} ref {q_ref}",
+                    32 * g + e
+                );
+                sum += qg;
+            }
+            assert_eq!(s[g], sum, "{what} sum of group {g}");
+        }
+    }
+
+    fn assert_close(gpu: &mut Gpu, t: &GpuTensor, want: &[f64], what: &str) {
+        let got = gpu.download_f32(t).unwrap();
+        for (i, (&g, &r)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (g as f64 - r).abs() <= 1e-5 * (1.0 + r.abs()),
+                "{what}[{i}]: gpu {g} ref {r}"
+            );
+        }
+    }
+
+    /// Every prep mode, run as the prep stage of a chained launch, against the
+    /// f64 reference, and the launch's GEMV rows against llama.cpp's dot
+    /// product with the activation the prep left.
+    #[test]
+    fn prep_matches_f64_reference() {
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if gpu.active_stream.is_none() {
+            gpu.active_stream = Some(gpu.hip.stream_create().unwrap());
+        }
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let k = 2048;
+        let nb = k / 128;
+        let rows = 16;
+        let eps = 1e-6;
+        let sync = Ptq1Sync::new(&mut gpu, 1).unwrap();
+        let mut w_bytes = vec![0u8; rows * nb * PTQ1_BLOCK_BYTES];
+        for blk in w_bytes.chunks_mut(PTQ1_BLOCK_BYTES) {
+            for b in blk[..24].iter_mut() {
+                *b = rng.below(243) as u8;
+            }
+            blk[24] = rng.below(81) as u8;
+            blk[25] = rng.below(81) as u8;
+            blk[26..28].copy_from_slice(&half::f16::from_f64(rng.unit() * 0.05).to_le_bytes());
+        }
+        let w = gpu.upload_raw(&w_bytes, &[w_bytes.len()]).unwrap();
+        let y = gpu.zeros(&[rows], DType::F32).unwrap();
+        for op in 1u8..=4 {
+            let x: Vec<f64> = (0..k).map(|_| rng.unit() * 3.0).collect();
+            let x2: Vec<f64> = (0..k).map(|_| rng.unit() * 3.0).collect();
+            let nw: Vec<f64> = (0..k).map(|_| 1.0 + rng.unit() * 0.5).collect();
+            let signs: Vec<f64> = (0..k)
+                .map(|_| if rng.below(2) == 0 { 1.0 } else { -1.0 })
+                .collect();
+            let f32s = |v: &[f64]| v.iter().map(|&a| a as f32).collect::<Vec<f32>>();
+            let (x_g, x2_g, nw_g, signs_g) = (
+                gpu.upload_f32(&f32s(&x), &[k]).unwrap(),
+                gpu.upload_f32(&f32s(&x2), &[k]).unwrap(),
+                gpu.upload_f32(&f32s(&nw), &[k]).unwrap(),
+                gpu.upload_f32(&f32s(&signs), &[k]).unwrap(),
+            );
+            // The f64 reference reads the f32 values the GPU reads.
+            let to64 = |v: &[f64]| v.iter().map(|&a| a as f32 as f64).collect::<Vec<f64>>();
+            let (v_ref, u_ref) =
+                prep_reference(op, &to64(&x), &to64(&x2), &to64(&nw), &to64(&signs), eps);
+            let act = Ptq1Act::new(&mut gpu, k).unwrap();
+            let vout = gpu.zeros(&[k], DType::F32).unwrap();
+            let prep_op = match op {
+                1 => Ptq1Prep::RmsNorm { weight: &nw_g },
+                2 => Ptq1Prep::SwiGlu { up: &x2_g },
+                3 => Ptq1Prep::GatedHeadNorm {
+                    z: &x2_g,
+                    weight: &nw_g,
+                },
+                _ => Ptq1Prep::SigmoidGate { gate: &x2_g },
+            };
+            sync.begin(&mut gpu).unwrap();
+            gpu.ptq1_gemv(
+                &[Ptq1Seg { w: &w, y: &y, rows }],
+                &act,
+                k,
+                false,
+                &Ptq1Chain {
+                    prep: Some(Ptq1PrepStage {
+                        x: &x_g,
+                        op: prep_op,
+                        signs: &signs_g,
+                        vout: Some(&vout),
+                        eps: eps as f32,
+                    }),
+                    sync: Some(&sync),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            check_act(&mut gpu, &act, &u_ref, &format!("op {op}"));
+            assert_close(&mut gpu, &vout, &v_ref, &format!("op {op} vout"));
+            // The GEMV rows against llama.cpp's decode of the prepared activation.
+            let q: Vec<i8> = gpu
+                .download_raw_bytes(&act.q)
+                .unwrap()
+                .iter()
+                .map(|&b| b as i8)
+                .collect();
+            let d = gpu.download_f32(&act.d).unwrap();
+            let got = gpu.download_f32(&y).unwrap();
+            for r in 0..rows {
+                let (mut want, mut mag) = (0f64, 0f64);
+                for b in 0..nb {
+                    let blk = &w_bytes
+                        [(r * nb + b) * PTQ1_BLOCK_BYTES..(r * nb + b + 1) * PTQ1_BLOCK_BYTES];
+                    let t = llama_trits(blk);
+                    let dw = half::f16::from_le_bytes([blk[26], blk[27]]).to_f64();
+                    for sb in 0..4 {
+                        let int: i64 = (0..32)
+                            .map(|e| t[32 * sb + e] as i64 * q[b * 128 + 32 * sb + e] as i64)
+                            .sum();
+                        let term = dw * d[b * 4 + sb] as f64 * int as f64;
+                        want += term;
+                        mag += term.abs();
+                    }
+                }
+                assert!(
+                    (got[r] as f64 - want).abs() <= 1e-5 * (1.0 + mag),
+                    "op {op} row {r}: gpu {} want {want}",
+                    got[r]
+                );
+            }
+            act.free(&mut gpu).unwrap();
+        }
+    }
 }
