@@ -87,19 +87,148 @@ fn unique_token() -> String {
 }
 
 /// Shared on-disk kernel cache root: `$HIPFIRE_KERNEL_CACHE` when set,
-/// otherwise `$HOME/.hipfire_kernels` so every worktree and daemon on the
+/// otherwise `<home>/.hipfire_kernels` so every worktree and daemon on the
 /// machine shares one content-keyed store instead of recompiling per CWD.
-/// Falls back to the legacy CWD-relative dir only when `HOME` is unset.
+/// `<home>` is `$HOME` on unix; on Windows it is `%USERPROFILE%` (or an
+/// absolute `%HOME%`), because native Windows processes have no `HOME` and an
+/// MSYS-style `HOME=/c/Users/u` is not a Windows path.
+/// Falls back to the legacy CWD-relative dir only when no home is known.
 /// Pre-existing CWD `.hipfire_kernels` dirs are left alone — they simply go
 /// unused, never deleted or migrated by this code.
 fn default_cache_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("HIPFIRE_KERNEL_CACHE") {
         return PathBuf::from(dir);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".hipfire_kernels");
+    match user_home() {
+        Some(home) => home.join(".hipfire_kernels"),
+        None => PathBuf::from(".hipfire_kernels"),
     }
-    PathBuf::from(".hipfire_kernels")
+}
+
+#[cfg(not(windows))]
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+#[cfg(windows)]
+fn user_home() -> Option<PathBuf> {
+    ["USERPROFILE", "HOME"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute())
+}
+
+#[cfg(windows)]
+const HIP_RUNTIME_WRAPPER: &str = "__clang_hip_runtime_wrapper.h";
+#[cfg(any(windows, test))]
+const MATH_FORWARD_DECLARES_INCLUDE: &str = "#include <__clang_cuda_math_forward_declares.h>";
+#[cfg(any(windows, test))]
+const CMATH_INCLUDE: &str = "#include <cmath>";
+
+/// The toolchain's `__clang_hip_runtime_wrapper.h` with the upstream LLVM fix
+/// 01d3932 (#201563) applied: the `__clang_cuda_math_forward_declares.h`
+/// include line moved in front of the `<cmath>` one (line endings kept; the
+/// Windows HIP SDK ships CRLF headers). `None` when the wrapper already has
+/// that order or does not have exactly one of each include line.
+///
+/// MSVC STL 14.50+ declares `isgreater`/`isless`/... `constexpr` under clang,
+/// which HIP treats as implicitly `__host__ __device__`; the device-only
+/// redeclarations that follow then fail with "__device__ function cannot
+/// overload __host__ __device__ function", so no kernel compiles on Windows
+/// with a ROCm (7.2 and older) predating the fix.
+#[cfg(any(windows, test))]
+fn reorder_hip_runtime_wrapper(wrapper: &str) -> Option<String> {
+    let mut lines: Vec<&str> = wrapper.split_inclusive('\n').collect();
+    let only = |directive: &str| {
+        let mut hits = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.trim_end() == directive);
+        match (hits.next(), hits.next()) {
+            (Some((at, _)), None) => Some(at),
+            _ => None,
+        }
+    };
+    let declares = only(MATH_FORWARD_DECLARES_INCLUDE)?;
+    let cmath = only(CMATH_INCLUDE)?;
+    if declares < cmath {
+        return None;
+    }
+    let line = lines.remove(declares);
+    lines.insert(cmath, line);
+    Some(lines.concat())
+}
+
+/// Device-compile flags replacing the implicit HIP runtime wrapper with the
+/// [`reorder_hip_runtime_wrapper`] copy, written once under the kernel cache
+/// root. Empty when the toolchain wrapper needs no fix or cannot be found or
+/// written (the compile then reports the toolchain's own error).
+#[cfg(windows)]
+fn msvc_hip_wrapper_flags(root: &Path) -> &'static [String] {
+    static FLAGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FLAGS
+        .get_or_init(|| match write_reordered_hip_wrapper(root) {
+            Ok(Some(path)) => vec![
+                "-nohipwrapperinc".to_owned(),
+                "-include".to_owned(),
+                KernelCompiler::win_short_path_if_needed(&path.to_string_lossy()),
+            ],
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                eprintln!("[compiler] HIP runtime wrapper fix unavailable: {error}");
+                Vec::new()
+            }
+        })
+}
+
+/// The newest `lib/clang/<version>/include` wrapper under `root`, reordered and
+/// published as `<cache root>/hip-wrapper/<sha256>/__clang_hip_runtime_wrapper.h`.
+#[cfg(windows)]
+fn write_reordered_hip_wrapper(root: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut wrappers: Vec<(Vec<u64>, PathBuf)> = Vec::new();
+    for clang in [root.join("lib").join("clang"), root.join("llvm").join("lib").join("clang")] {
+        let Ok(entries) = std::fs::read_dir(&clang) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path().join("include").join(HIP_RUNTIME_WRAPPER);
+            if !path.is_file() {
+                continue;
+            }
+            let version = entry
+                .file_name()
+                .to_string_lossy()
+                .split('.')
+                .map(|part| part.parse().unwrap_or(0))
+                .collect();
+            wrappers.push((version, path));
+        }
+    }
+    let Some((_, source)) = wrappers.into_iter().max() else {
+        return Ok(None);
+    };
+    let Some(fixed) = reorder_hip_runtime_wrapper(&std::fs::read_to_string(&source)?) else {
+        return Ok(None);
+    };
+    let dir = default_cache_root()
+        .join("hip-wrapper")
+        .join(&sha256_hex(fixed.as_bytes())[..16]);
+    let path = dir.join(HIP_RUNTIME_WRAPPER);
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == fixed) {
+        return Ok(Some(path));
+    }
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!("{HIP_RUNTIME_WRAPPER}.{}.tmp", unique_token()));
+    std::fs::write(&tmp, &fixed)?;
+    if let Err(error) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        // A concurrent process published the same content-keyed file.
+        if !std::fs::read_to_string(&path).is_ok_and(|existing| existing == fixed) {
+            return Err(error);
+        }
+    }
+    Ok(Some(path))
 }
 
 /// Content-keyed stem for hot entries: module name plus the full cache hash
@@ -1637,6 +1766,10 @@ impl KernelCompiler {
                 passthrough.extend(Self::rocm_root_flags(root));
             }
         }
+        #[cfg(windows)]
+        if let Some(root) = selected_root.as_ref() {
+            passthrough.extend_from_slice(msvc_hip_wrapper_flags(root));
+        }
         if let Some(candidate) =
             selected_root.map(|root| root.join("include").to_string_lossy().into_owned())
         {
@@ -2583,6 +2716,31 @@ mod tests {
     }
 
     #[test]
+    fn hip_wrapper_reorder_moves_forward_declares_before_cmath_once() {
+        let broken = "#if __HIP__\n#include <cmath>\n#include <cstdlib>\n\
+                      #include <__clang_hip_math.h>\n\
+                      #include <__clang_cuda_math_forward_declares.h>\n\
+                      #include <__clang_hip_cmath.h>\n#endif\n";
+        let fixed = reorder_hip_runtime_wrapper(broken).expect("old order is fixed");
+        assert_eq!(
+            fixed,
+            "#if __HIP__\n#include <__clang_cuda_math_forward_declares.h>\n\
+             #include <cmath>\n#include <cstdlib>\n#include <__clang_hip_math.h>\n\
+             #include <__clang_hip_cmath.h>\n#endif\n"
+        );
+        // An already fixed (upstream 01d3932) wrapper is left to the toolchain.
+        assert_eq!(reorder_hip_runtime_wrapper(&fixed), None);
+        // An unrecognized wrapper is never rewritten.
+        assert_eq!(reorder_hip_runtime_wrapper("#include <cmath>\n"), None);
+        // The Windows HIP SDK ships CRLF headers; line endings are preserved.
+        let crlf = broken.replace('\n', "\r\n");
+        assert_eq!(
+            reorder_hip_runtime_wrapper(&crlf),
+            Some(fixed.replace('\n', "\r\n"))
+        );
+    }
+
+    #[test]
     fn default_cache_root_honors_env_and_shared_default() {
         // Race-free (no env mutation): assert the ambient resolution.
         match std::env::var_os("HIPFIRE_KERNEL_CACHE") {
@@ -2598,11 +2756,11 @@ mod tests {
                     Some(".hipfire_kernels"),
                     "default must be a single shared .hipfire_kernels root, not the CWD"
                 );
-                if let Some(home) = std::env::var_os("HOME") {
+                if let Some(home) = user_home() {
                     assert_eq!(
                         root,
-                        PathBuf::from(home).join(".hipfire_kernels"),
-                        "default must live under HOME so all worktrees share it"
+                        home.join(".hipfire_kernels"),
+                        "default must live under the user home so all worktrees share it"
                     );
                 }
             }
@@ -2758,30 +2916,63 @@ mod tests {
         );
     }
 
+    /// Write an executable script: `#!/bin/sh` on unix, a `.cmd` batch file on
+    /// Windows (where `Command` runs `.cmd` through cmd.exe).
+    fn install_script(bin_dir: &Path, name: &str, sh: &str, cmd: &str) -> PathBuf {
+        std::fs::create_dir_all(bin_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = cmd;
+            let path = bin_dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{sh}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+        #[cfg(windows)]
+        {
+            let _ = sh;
+            let path = bin_dir.join(format!("{name}.cmd"));
+            std::fs::write(&path, format!("@echo off\r\n{}", cmd.replace('\n', "\r\n"))).unwrap();
+            path
+        }
+    }
+
+    /// Batch body that sets `out` to the value following `-o`.
+    #[cfg(windows)]
+    const CMD_FIND_OUT: &str = ":loop\nif \"%~1\"==\"\" goto done\n\
+        if \"%~1\"==\"-o\" (set \"out=%~2\" & shift & shift & goto loop)\n\
+        shift\ngoto loop\n:done\n";
+    #[cfg(not(windows))]
+    const CMD_FIND_OUT: &str = "";
+
     /// Write an executable fake hipcc that copies a canned blob to `-o` path,
     /// or exits nonzero when `fail` is true.
     fn install_fake_hipcc(bin_dir: &Path, canned_blob: &[u8], fail: bool) -> PathBuf {
         std::fs::create_dir_all(bin_dir).unwrap();
         let blob_path = bin_dir.join("canned.hsaco");
         std::fs::write(&blob_path, canned_blob).unwrap();
-        let hipcc = bin_dir.join("fake_hipcc");
-        let script = if fail {
-            "#!/bin/sh\necho 'fake hipcc failure' >&2\nexit 1\n".to_string()
-        } else {
-            format!(
-                "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\ncp \"{}\" \"$out\"\n",
-                blob_path.display()
+        if fail {
+            install_script(
+                bin_dir,
+                "fake_hipcc",
+                "echo 'fake hipcc failure' >&2\nexit 1\n",
+                "echo fake hipcc failure 1>&2\nexit /b 1\n",
             )
-        };
-        std::fs::write(&hipcc, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&hipcc).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&hipcc, perms).unwrap();
+        } else {
+            install_script(
+                bin_dir,
+                "fake_hipcc",
+                &format!(
+                    "out=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\ncp \"{}\" \"$out\"\n",
+                    blob_path.display()
+                ),
+                &format!(
+                    "{CMD_FIND_OUT}copy /y /b \"{}\" \"%out%\" >nul\n",
+                    blob_path.display()
+                ),
+            )
         }
-        hipcc
     }
 
     fn leftover_temps(dir: &Path) -> Vec<String> {
@@ -3152,20 +3343,20 @@ mod tests {
         std::fs::create_dir_all(&hot).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
         let calls = root.join("calls");
-        let hipcc = bin.join("slow_hipcc");
-        std::fs::write(
-            &hipcc,
-            format!(
-                "#!/bin/sh\necho x >> \"{}\"\nsleep 0.3\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf COMPILED > \"$out\"\n",
+        let hipcc = install_script(
+            &bin,
+            "slow_hipcc",
+            &format!(
+                "echo x >> \"{}\"\nsleep 0.3\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf COMPILED > \"$out\"\n",
                 calls.display()
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hipcc, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            // `ping -n 2` waits ~1 s: cmd.exe has no sub-second sleep.
+            // `set /p` always leaves ERRORLEVEL 1, hence the explicit exit.
+            &format!(
+                "echo x>> \"{}\"\nping -n 2 127.0.0.1 >nul\n{CMD_FIND_OUT}<nul set /p =COMPILED> \"%out%\"\nexit /b 0\n",
+                calls.display()
+            ),
+        );
         let ranks = 4;
         let start = Arc::new(std::sync::Barrier::new(ranks));
         let results = (0..ranks)
@@ -3635,6 +3826,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Windows indexed packs are verified without the local toolchain id
+    // (`check_indexed_object`), so a foreign-build pack loads there.
+    #[cfg(not(windows))]
     #[test]
     fn indexed_package_from_another_compiler_build_is_rebuilt_not_loaded() {
         let root = temp_root("indexed_foreign_toolchain");
