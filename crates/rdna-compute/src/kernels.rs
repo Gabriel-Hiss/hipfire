@@ -7587,6 +7587,10 @@ pub const DEQUANT_BQ1G128_TO_F16_SRC: &str =
 /// The arithmetic is proven against llama.cpp's decoder in `lean/Ptq1`.
 pub const PTQ1_SRC: &str = include_str!("../../../kernels/src/ptq1.hip");
 
+/// PTQ1_0 prefill: WMMA GEMM over many tokens with the weight blocks decoded to
+/// fp16 in LDS, and the batched activation, delta-net and attention helpers.
+pub const PTQ1_PREFILL_SRC: &str = include_str!("../../../kernels/src/ptq1_prefill.hip");
+
 /// TQ2-G128 GEMV: correctness-first FP decode GEMV for PrismML Q2_0 ternary.
 /// Mirrors GEMV_HFQ2G128_SRC's layout/reduction, swapping the affine
 /// [f32 scale][f32 zero][32B codes] (40B) block for the ternary
