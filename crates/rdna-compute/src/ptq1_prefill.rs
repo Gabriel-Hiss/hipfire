@@ -153,6 +153,285 @@ impl Gpu {
             &args,
         )
     }
+
+    /// Rows `tokens[t]` (i32, `t < n_tokens`) of a Hadamard-latent PTQ1_0
+    /// table into `out[t]` (`[n_tokens][k]` f32), as [`Gpu::ptq1_embed`] does
+    /// for one token.
+    pub fn ptq1_embed_batch(
+        &mut self,
+        table: &GpuTensor,
+        tokens: &GpuTensor,
+        signs: &GpuTensor,
+        out: &GpuTensor,
+        k: usize,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        assert_eq!(k % 1024, 0);
+        assert!(out.numel() >= n_tokens * k && tokens.buf.size() >= n_tokens * 4);
+        let args = [
+            Karg::P(table.buf.as_ptr()),
+            Karg::P(tokens.buf.as_ptr()),
+            Karg::P(signs.buf.as_ptr()),
+            Karg::P(out.buf.as_ptr()),
+            Karg::I(k as i32),
+        ];
+        self.ptq1_prefill_launch(
+            "ptq1_embed_batch",
+            [(k / 1024) as u32, n_tokens as u32, 1],
+            [256, 1, 1],
+            &args,
+        )
+    }
+
+    /// Prefill activation of `n_tokens` rows of `x` (`[n_tokens][k]`): `op`
+    /// (`None`: `x` itself), the signs, the normalized Hadamard transform per 1024 block, then fp16
+    /// into `out` in the fragment-tiled layout [`Gpu::ptq1_gemm`] reads
+    /// (`[t / 16][k / 16][t % 16][k % 16]`; `out` must hold whole tiles of
+    /// [`PREFILL_TOKEN_TILE`] tokens). `vout` receives `op`'s result before
+    /// the signs. The operands of `op` share `x`'s row layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ptq1_prep_f16(
+        &mut self,
+        x: &GpuTensor,
+        op: Option<Ptq1Prep>,
+        signs: &GpuTensor,
+        vout: Option<&GpuTensor>,
+        out: &GpuTensor,
+        k: usize,
+        n_tokens: usize,
+        eps: f32,
+    ) -> HipResult<()> {
+        assert_eq!(k % 1024, 0);
+        assert!(x.numel() >= n_tokens * k);
+        assert!(out.buf.size() >= n_tokens.next_multiple_of(GEMM_BN) * k * 2);
+        let (mode, x2, nw) = op.map_or((0, null(), null()), |op| op.kernel_args());
+        let args = [
+            Karg::P(x.buf.as_ptr()),
+            Karg::P(x2),
+            Karg::P(nw),
+            Karg::P(signs.buf.as_ptr()),
+            Karg::P(vout.map_or(null(), |v| v.buf.as_ptr())),
+            Karg::P(out.buf.as_ptr()),
+            Karg::I(k as i32),
+            Karg::F(eps),
+            Karg::I(mode),
+        ];
+        self.ptq1_prefill_launch(
+            "ptq1_prep_f16",
+            [(k / 1024) as u32, n_tokens as u32, 1],
+            [256, 1, 1],
+            &args,
+        )
+    }
+
+    /// `y[t][r] = w[r] · x[t]` for bf16 rows `w` (`[rows][k]`) and f32
+    /// activations `x` (`[n_tokens][k]`); `y` has row stride `ldy`. With
+    /// `gdn_gates = Some((dt_bias, ssm_a, n_v))` the rows are the delta-net
+    /// `[alpha | beta]` projection and leave as the gates the recurrence uses:
+    /// `a = exp(softplus(alpha + dt_bias) · ssm_a)` and `sigmoid(beta)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ptq1_bf16_rows_batch(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        rows: usize,
+        k: usize,
+        n_tokens: usize,
+        ldy: usize,
+        gdn_gates: Option<(&GpuTensor, &GpuTensor, usize)>,
+    ) -> HipResult<()> {
+        assert_eq!(k % 256, 0);
+        assert!(w.buf.size() >= rows * k * 2 && x.numel() >= n_tokens * k);
+        let (dt, sa, n_v) = match gdn_gates {
+            Some((dt, sa, n_v)) => {
+                assert_eq!(rows, 2 * n_v);
+                (dt.buf.as_ptr(), sa.buf.as_ptr(), n_v)
+            }
+            None => (null(), null(), 0),
+        };
+        let args = [
+            Karg::P(w.buf.as_ptr()),
+            Karg::P(x.buf.as_ptr()),
+            Karg::P(y.buf.as_ptr()),
+            Karg::I(rows as i32),
+            Karg::I(k as i32),
+            Karg::I(n_tokens as i32),
+            Karg::I(ldy as i32),
+            Karg::P(dt),
+            Karg::P(sa),
+            Karg::I(n_v as i32),
+        ];
+        self.ptq1_prefill_launch(
+            "ptq1_bf16_rows_batch",
+            [rows.div_ceil(32) as u32, n_tokens.div_ceil(16) as u32, 1],
+            [256, 1, 1],
+            &args,
+        )
+    }
+
+    /// Delta-net conv4 + silu over `n_tokens` rows of `qkv`
+    /// (`[n_tokens][channels]`) into `out`, carrying the conv ring.
+    pub fn bonsai_gdn_conv_batch(
+        &mut self,
+        qkv: &GpuTensor,
+        conv_w: &GpuTensor,
+        conv_state: &GpuTensor,
+        out: &GpuTensor,
+        channels: usize,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        assert!(qkv.numel() >= n_tokens * channels && out.numel() >= n_tokens * channels);
+        let args = [
+            Karg::P(qkv.buf.as_ptr()),
+            Karg::P(conv_w.buf.as_ptr()),
+            Karg::P(conv_state.buf.as_ptr()),
+            Karg::P(out.buf.as_ptr()),
+            Karg::I(channels as i32),
+            Karg::I(n_tokens as i32),
+        ];
+        self.ptq1_prefill_launch(
+            "bonsai_gdn_conv_batch",
+            [
+                channels.div_ceil(256) as u32,
+                n_tokens.div_ceil(16) as u32,
+                1,
+            ],
+            [256, 1, 1],
+            &args,
+        )
+    }
+
+    /// L2-normalized delta-net q (also `* 1/sqrt(128)`) and k heads of every
+    /// token, from the conv output (`[n_tokens][channels]`, q heads then k
+    /// heads first) into `q` and `k` (`[n_tokens][n_k][128]`), and
+    /// `kq[t][j] = q_j · k_j` of the normalized heads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bonsai_gdn_qknorm_batch(
+        &mut self,
+        conv: &GpuTensor,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        kq: &GpuTensor,
+        n_k: usize,
+        channels: usize,
+        n_tokens: usize,
+        eps: f32,
+    ) -> HipResult<()> {
+        assert!(q.numel() >= n_tokens * n_k * 128 && k.numel() >= n_tokens * n_k * 128);
+        assert!(kq.numel() >= n_tokens * n_k);
+        let args = [
+            Karg::P(conv.buf.as_ptr()),
+            Karg::P(q.buf.as_ptr()),
+            Karg::P(k.buf.as_ptr()),
+            Karg::P(kq.buf.as_ptr()),
+            Karg::I(n_k as i32),
+            Karg::I(channels as i32),
+            Karg::F(eps),
+        ];
+        self.ptq1_prefill_launch(
+            "bonsai_gdn_qknorm_batch",
+            [n_k.div_ceil(8) as u32, n_tokens as u32, 1],
+            [256, 1, 1],
+            &args,
+        )
+    }
+
+    /// Delta-net recurrence over `n_tokens` tokens in order, the state staying
+    /// on chip: `out[t]` (`[n_tokens][n_v][128]`) per token, `state` updated.
+    /// Value rows come from `conv` (row stride `channels`) at channel `vbase`;
+    /// `gates` holds `[a | beta]` per token with row stride `ldg`, as
+    /// [`Gpu::ptq1_bf16_rows_batch`] leaves them with `gdn_gates`; `kq` is
+    /// [`Gpu::bonsai_gdn_qknorm_batch`]'s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bonsai_gdn_scan_batch(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        conv: &GpuTensor,
+        channels: usize,
+        vbase: usize,
+        gates: &GpuTensor,
+        ldg: usize,
+        kq: &GpuTensor,
+        state: &GpuTensor,
+        out: &GpuTensor,
+        n_v: usize,
+        n_k: usize,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        assert_eq!(n_v % n_k, 0);
+        assert!(out.numel() >= n_tokens * n_v * 128 && state.numel() >= n_v * 128 * 128);
+        let args = [
+            Karg::P(q.buf.as_ptr()),
+            Karg::P(k.buf.as_ptr()),
+            Karg::P(conv.buf.as_ptr()),
+            Karg::I(channels as i32),
+            Karg::I(vbase as i32),
+            Karg::P(gates.buf.as_ptr()),
+            Karg::I(ldg as i32),
+            Karg::P(kq.buf.as_ptr()),
+            Karg::P(state.buf.as_ptr()),
+            Karg::P(out.buf.as_ptr()),
+            Karg::I(n_v as i32),
+            Karg::I((n_v / n_k) as i32),
+            Karg::I(n_tokens as i32),
+        ];
+        // One workgroup per 32 state rows (four lanes per row): four per value head.
+        self.ptq1_prefill_launch(
+            "bonsai_gdn_scan_batch",
+            [(n_v * 4) as u32, 1, 1],
+            [128, 1, 1],
+            &args,
+        )
+    }
+
+    /// [`Gpu::bonsai_attn_qk`] for `n_tokens` tokens at positions `pos0 ..`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bonsai_attn_qk_batch(
+        &mut self,
+        qfull: &GpuTensor,
+        q: &GpuTensor,
+        gate: &GpuTensor,
+        k: &GpuTensor,
+        q_norm: &GpuTensor,
+        k_norm: &GpuTensor,
+        pos0: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        n_rot: usize,
+        theta_base: f32,
+        eps: f32,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        assert!(
+            n_rot == 64 || n_rot == 0,
+            "bonsai_attn_qk_batch: n_rot {n_rot}"
+        );
+        assert!(
+            qfull.numel() >= n_tokens * n_heads * 512 && k.numel() >= n_tokens * n_kv_heads * 256
+        );
+        let args = [
+            Karg::P(qfull.buf.as_ptr()),
+            Karg::P(q.buf.as_ptr()),
+            Karg::P(gate.buf.as_ptr()),
+            Karg::P(k.buf.as_ptr()),
+            Karg::P(q_norm.buf.as_ptr()),
+            Karg::P(k_norm.buf.as_ptr()),
+            Karg::I(pos0 as i32),
+            Karg::I(n_heads as i32),
+            Karg::I(n_kv_heads as i32),
+            Karg::I(n_rot as i32),
+            Karg::F(theta_base),
+            Karg::F(eps),
+        ];
+        self.ptq1_prefill_launch(
+            "bonsai_attn_qk_batch",
+            [(n_heads + n_kv_heads) as u32, n_tokens as u32, 1],
+            [32, 1, 1],
+            &args,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +601,116 @@ mod tests {
                     got[j]
                 );
             }
+        }
+    }
+
+    /// The batched delta-net recurrence over a token count that is not a
+    /// multiple of its staging block, with two value heads per key head,
+    /// equals an f64 run of the same recurrence, token by token: every output
+    /// and the final state.
+    #[test]
+    fn gdn_scan_matches_f64_reference() {
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B);
+        let (n_k, n_v, t) = (2usize, 4usize, 37usize);
+        let rep = n_v / n_k;
+        let vbase = 2 * n_k * 128;
+        // Spare columns: the conv row stride is not the value width.
+        let channels = vbase + n_v * 128 + 32;
+        let unit = |rng: &mut Rng, n: usize| -> Vec<f64> {
+            let v: Vec<f64> = (0..n).map(|_| rng.unit()).collect();
+            let s = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            v.into_iter().map(|x| x / s).collect()
+        };
+        let mut q = vec![0f64; t * n_k * 128];
+        let mut k = vec![0f64; t * n_k * 128];
+        let mut kq = vec![0f64; t * n_k];
+        for i in 0..t * n_k {
+            let (qh, kh) = (unit(&mut rng, 128), unit(&mut rng, 128));
+            kq[i] = qh.iter().zip(&kh).map(|(a, b)| a * b).sum();
+            q[i * 128..(i + 1) * 128].copy_from_slice(&qh);
+            k[i * 128..(i + 1) * 128].copy_from_slice(&kh);
+        }
+        let conv: Vec<f64> = (0..t * channels).map(|_| rng.unit()).collect();
+        // [a | beta] per token: a in (0.5, 1), beta in (0, 1).
+        let gates: Vec<f64> = (0..t * 2 * n_v)
+            .map(|i| {
+                if i % (2 * n_v) < n_v {
+                    0.75 + 0.25 * rng.unit()
+                } else {
+                    0.5 + 0.5 * rng.unit()
+                }
+            })
+            .collect();
+        let s0: Vec<f64> = (0..n_v * 128 * 128).map(|_| 0.1 * rng.unit()).collect();
+
+        // The kernel sees f32: the reference runs on the same rounded inputs.
+        let r32 = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<f32>>();
+        let up = |gpu: &mut Gpu, v: &[f64]| {
+            let h = r32(v);
+            gpu.upload_f32(&h, &[h.len()]).unwrap()
+        };
+        let qt = up(&mut gpu, &q);
+        let kt = up(&mut gpu, &k);
+        let kqt = up(&mut gpu, &kq);
+        let ct = up(&mut gpu, &conv);
+        let gt = up(&mut gpu, &gates);
+        let st = up(&mut gpu, &s0);
+        let out = gpu.zeros(&[t * n_v * 128], DType::F32).unwrap();
+        gpu.bonsai_gdn_scan_batch(
+            &qt,
+            &kt,
+            &ct,
+            channels,
+            vbase,
+            &gt,
+            2 * n_v,
+            &kqt,
+            &st,
+            &out,
+            n_v,
+            n_k,
+            t,
+        )
+        .unwrap();
+        let got = gpu.download_f32(&out).unwrap();
+        let got_s = gpu.download_f32(&st).unwrap();
+
+        let r = |v: &[f64]| r32(v).into_iter().map(f64::from).collect::<Vec<f64>>();
+        let (q, k, kq, conv, gates) = (r(&q), r(&k), r(&kq), r(&conv), r(&gates));
+        let mut s = r(&s0);
+        for tok in 0..t {
+            for h in 0..n_v {
+                let kh = h / rep;
+                let kv = &k[(tok * n_k + kh) * 128..][..128];
+                let qv = &q[(tok * n_k + kh) * 128..][..128];
+                let a = gates[tok * 2 * n_v + h];
+                let beta = gates[tok * 2 * n_v + n_v + h];
+                for row in 0..128 {
+                    let sr = &mut s[(h * 128 + row) * 128..][..128];
+                    let sk: f64 = sr.iter().zip(kv).map(|(x, y)| x * y).sum();
+                    let sq: f64 = sr.iter().zip(qv).map(|(x, y)| x * y).sum();
+                    let delta = (conv[tok * channels + vbase + h * 128 + row] - a * sk) * beta;
+                    let want = a * sq + delta * kq[tok * n_k + kh];
+                    let g = got[(tok * n_v + h) * 128 + row] as f64;
+                    assert!(
+                        (g - want).abs() <= 1e-4 * (1.0 + want.abs()),
+                        "token {tok} head {h} row {row}: gpu {g} want {want}"
+                    );
+                    for (c, x) in sr.iter_mut().enumerate() {
+                        *x = a * *x + kv[c] * delta;
+                    }
+                }
+            }
+        }
+        for (i, (&g, &w)) in got_s.iter().zip(&s).enumerate() {
+            assert!(
+                (g as f64 - w).abs() <= 1e-4 * (1.0 + w.abs()),
+                "state {i}: gpu {g} want {w}"
+            );
         }
     }
 }
