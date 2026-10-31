@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Load a Ternary Bonsai 2 PTQ1_0 GGUF, greedy-decode a prompt and report the
-//! decode rate. `BONSAI_REPLAYS=<n>` then also times `n` back-to-back replays
-//! of the captured step: the GPU-side rate, without the per-token host work.
+//! Load a Ternary Bonsai 2 PTQ1_0 GGUF, prefill a prompt, greedy-decode and
+//! report both rates. The prompt goes through the batched prefill
+//! (`BONSAI_PREFILL=step` feeds it token by token through the decode step
+//! instead); an untimed prefill of the same prompt compiles its kernels first.
+//! `BONSAI_REPLAYS=<n>` then also times `n` back-to-back replays of the
+//! captured decode step: the GPU-side rate, without the per-token host work.
 //!
 //!   cargo run --release -p hipfire-arch-bonsai --example bonsai_bench -- \
 //!       <model.gguf> "<prompt>" [max_new_tokens]
 
+use hipfire_arch_bonsai::prefill::{self, PrefillScratch};
 use hipfire_arch_bonsai::{forward, BonsaiConfig, BonsaiState, BonsaiWeights};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::tokenizer::Tokenizer;
@@ -42,9 +46,24 @@ fn main() -> Result<(), String> {
     );
     let prompt = tok.encode(&text);
     let im_end = tok.special_token_id("<|im_end|>");
+    let stepwise = std::env::var("BONSAI_PREFILL").as_deref() == Ok("step");
+    let ps = PrefillScratch::new(&mut gpu, &cfg).map_err(|e| format!("{e:?}"))?;
+    if !stepwise {
+        // The kernels a prefill uses depend on its length (token tile,
+        // attention route): warm with the prompt itself.
+        prefill::prefill(&mut gpu, &cfg, &weights, &mut state, &ps, &prompt)
+            .map_err(|e| format!("prefill warm-up: {e:?}"))?;
+        gpu.hip.device_synchronize().map_err(|e| format!("{e:?}"))?;
+        state.reset(&mut gpu).map_err(|e| format!("{e:?}"))?;
+    }
     let t1 = Instant::now();
-    for (i, &t) in prompt.iter().enumerate() {
-        forward::decode_step(&mut gpu, &cfg, &weights, &mut state, t, i)
+    if stepwise {
+        for (i, &t) in prompt.iter().enumerate() {
+            forward::decode_step(&mut gpu, &cfg, &weights, &mut state, t, i)
+                .map_err(|e| format!("prefill: {e:?}"))?;
+        }
+    } else {
+        prefill::prefill(&mut gpu, &cfg, &weights, &mut state, &ps, &prompt)
             .map_err(|e| format!("prefill: {e:?}"))?;
     }
     let mut next = gpu
@@ -111,6 +130,7 @@ fn main() -> Result<(), String> {
             n as f64 / s
         );
     }
+    ps.free_gpu(&mut gpu);
     state.free_gpu(&mut gpu);
     weights.free_gpu(&mut gpu);
     Ok(())
