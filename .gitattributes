@@ -1,2 +1,17 @@
+# Check text files out with LF on every platform. Kernel sources are embedded
+# with include_str! and hashed into kernel-cache keys, guard texts are matched
+# byte-for-byte, prompt fixtures are md5-pinned and shell scripts must run in
+# WSL/MSYS: a Windows `core.autocrlf=true` checkout (the Git for Windows
+# default) silently breaks all of them.
+* text=auto eol=lf
+
+# cmd.exe needs CRLF for labels and multi-line blocks.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Byte-exact fixtures whose mixed line endings are part of the content.
+benchmarks/prompts/dirty/dirty_fib.txt -text
+docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/g0-preflight/08-network.txt -text
+
 # Preserve byte-identical benchmark prompts whose whitespace is part of the fixture.
 benchmarks/prompts/qwen38_issue693_longcode_20676.txt whitespace=-trailing-space
