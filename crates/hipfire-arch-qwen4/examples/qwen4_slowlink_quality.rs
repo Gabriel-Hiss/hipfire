@@ -1131,21 +1131,39 @@ struct ModelStat {
 }
 
 fn stat_model(path: &Path) -> Result<ModelStat, String> {
-    use std::os::unix::fs::MetadataExt;
     let meta =
         std::fs::metadata(path).map_err(|e| format!("stat model {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("model {} is not a regular file", path.display()));
     }
-    Ok(ModelStat {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        size: meta.size(),
-        mtime_sec: meta.mtime(),
-        mtime_nsec: meta.mtime_nsec(),
-        ctime_sec: meta.ctime(),
-        ctime_nsec: meta.ctime_nsec(),
-    })
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(ModelStat {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        // No ctime/dev/ino off unix: `StatKey` pins dev/ino to 0 and the
+        // ctime is metadata only, never compared.
+        let key = StatKey::of(&meta);
+        Ok(ModelStat {
+            dev: key.dev,
+            ino: key.ino,
+            size: key.size,
+            mtime_sec: key.mtime_sec,
+            mtime_nsec: key.mtime_nsec,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+        })
+    }
 }
 
 impl Manifest {
@@ -1398,7 +1416,6 @@ fn verify_verified_identity(
     sealed: &SealedExpect,
     model: &Path,
 ) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
     let home = hipfire_config::hipfire_home().map_err(|e| format!("hipfire_home: {e}"))?;
     if Path::new(&sealed.cache_home) != home {
         return Err(format!(
@@ -1440,6 +1457,7 @@ fn verify_verified_identity(
                 }
                 let meta =
                     std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+                let key = StatKey::of(&meta);
                 let check = |field: &str, got: u64, want: u64| -> Result<(), String> {
                     if got != want {
                         return Err(format!("verified_cache entry for {want} has stale {field}"));
@@ -1448,21 +1466,21 @@ fn verify_verified_identity(
                 };
                 check(
                     "dev",
-                    meta.dev(),
+                    key.dev,
                     map.get("dev")
                         .and_then(Value::as_u64)
                         .ok_or_else(|| format!("verified_cache entry for {want} has no dev"))?,
                 )?;
                 check(
                     "ino",
-                    meta.ino(),
+                    key.ino,
                     map.get("ino")
                         .and_then(Value::as_u64)
                         .ok_or_else(|| format!("verified_cache entry for {want} has no ino"))?,
                 )?;
                 check(
                     "size",
-                    meta.size(),
+                    key.size,
                     map.get("size")
                         .and_then(Value::as_u64)
                         .ok_or_else(|| format!("verified_cache entry for {want} has no size"))?,
@@ -1475,7 +1493,7 @@ fn verify_verified_identity(
                     .get("mtime_nsec")
                     .and_then(Value::as_i64)
                     .ok_or_else(|| format!("verified_cache entry for {want} has no mtime_nsec"))?;
-                if meta.mtime() != mtime_sec || meta.mtime_nsec() != mtime_nsec {
+                if key.mtime_sec != mtime_sec || key.mtime_nsec != mtime_nsec {
                     return Err(format!("verified_cache entry for {want} has stale mtime"));
                 }
                 return Ok(sha.to_string());
