@@ -93,6 +93,7 @@ pub mod profile_rocprof;
 pub mod profiler;
 pub mod qsa_pooled_mirror;
 pub mod ptq1;
+pub mod ptq1_prefill;
 pub mod qwen35_fa_batch;
 pub mod railgun_check;
 pub mod railgun_window;
