@@ -673,11 +673,22 @@ fn read_job(file: &File, job: &HfqReadJob, evict_page_cache: bool) -> io::Result
     })
 }
 
-#[cfg(unix)]
+/// Positioned read of exactly `buffer.len()` bytes; safe to call from several
+/// lanes on one `File` because no shared file cursor is used (`pread` on
+/// unix, `seek_read` on Windows — a `try_clone` + `seek` would share the
+/// cursor between handles and race).
+#[cfg(any(unix, windows))]
 fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
     while !buffer.is_empty() {
-        let read = match file.read_at(buffer, offset) {
+        #[cfg(unix)]
+        let result = file.read_at(buffer, offset);
+        #[cfg(windows)]
+        let result = file.seek_read(buffer, offset);
+        let read = match result {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result.map_err(|error| {
                 io::Error::new(
@@ -698,7 +709,7 @@ fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Res
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = file.try_clone()?;
@@ -914,6 +925,8 @@ mod tests {
         }
     }
 
+    // Shrinks the file under the source's mapping; Windows forbids that.
+    #[cfg(unix)]
     #[test]
     fn direct_ranges_reject_eof_and_identity_change() {
         let mut file = tempfile::NamedTempFile::new().unwrap();

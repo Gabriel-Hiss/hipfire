@@ -2029,26 +2029,15 @@ impl HfqFile {
     pub fn load_identity(&self) -> HipResult<HfqSourceIdentity> {
         let canonical_path =
             std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-        let meta = std::fs::metadata(&self.path).map_err(|e| {
+        let stat = crate::model_source::file_stat(&self.path).map_err(|e| {
             HipError::new(
                 0,
                 &format!("HfqFile::load_identity: metadata({:?}): {}", self.path, e),
             )
         })?;
-        let len = meta.len();
-        #[cfg(unix)]
-        let (dev, ino) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
-        #[cfg(not(unix))]
-        let (dev, ino) = (0u64, 0u64);
-        let (mtime_secs, mtime_nanos) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-            .unwrap_or((0, 0));
+        let len = stat.len;
+        let (dev, ino) = (stat.dev, stat.ino);
+        let (mtime_secs, mtime_nanos) = (stat.mtime_secs, stat.mtime_nanos);
         let manifest = self
             .tensors
             .iter()
@@ -4815,6 +4804,9 @@ mod overlay_tests {
         assert!(err.to_string().contains("truncated"), "got: {err}");
     }
 
+    // Shrinking a file under a live mapping is impossible on Windows
+    // (ERROR_USER_MAPPED_FILE), so a short read cannot be staged there.
+    #[cfg(unix)]
     #[test]
     fn short_read_vec_returns_none_not_zero_fill() {
         let dir = tempfile::tempdir().unwrap();
@@ -4836,6 +4828,7 @@ mod overlay_tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn short_read_pread_returns_none_not_zero_fill() {
         let dir = tempfile::tempdir().unwrap();

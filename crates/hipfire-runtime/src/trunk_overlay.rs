@@ -504,7 +504,14 @@ pub fn write_trunk_overlay(
             }
             Ok(())
         })
-        .and_then(|()| File::open(&partial)?.sync_all());
+        // Windows `FlushFileBuffers` needs write access; a read-only handle
+        // fails with ERROR_ACCESS_DENIED.
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&partial)?
+                .sync_all()
+        });
     if let Err(e) = written {
         let _ = std::fs::remove_file(&partial);
         return Err(format!("write {}: {e}", partial.display()));

@@ -502,59 +502,129 @@ fn check_file_range(
 pub fn capture_file_identity(path: &Path) -> Result<SourceFileIdentity, SourceError> {
     let canonical_path =
         std::fs::canonicalize(path).map_err(|source| SourceError::Io { offset: 0, source })?;
-    let metadata = std::fs::metadata(&canonical_path)
-        .map_err(|source| SourceError::Io { offset: 0, source })?;
-    Ok(identity_from_metadata(canonical_path, &metadata))
+    let stat = file_stat(&canonical_path).map_err(|source| SourceError::Io { offset: 0, source })?;
+    Ok(stat.identity(canonical_path))
 }
 
-/// One file identity from an already-obtained [`std::fs::Metadata`].
-fn identity_from_metadata(
-    canonical_path: PathBuf,
-    metadata: &std::fs::Metadata,
-) -> SourceFileIdentity {
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
-    };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0, 0);
-    let (mtime_secs, mtime_nanos) = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| (duration.as_secs() as i64, duration.subsec_nanos()))
-        .unwrap_or((0, 0));
-    SourceFileIdentity {
-        canonical_path,
-        dev,
-        ino,
-        len: metadata.len(),
-        mtime_secs,
-        mtime_nanos,
+/// The identity fields of one file, read by path in one `stat` (unix) or one
+/// handle open (Windows).
+pub(crate) struct FileStat {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) len: u64,
+    pub(crate) mtime_secs: i64,
+    pub(crate) mtime_nanos: u32,
+}
+
+impl FileStat {
+    fn from_metadata(metadata: &std::fs::Metadata, dev: u64, ino: u64) -> Self {
+        let (mtime_secs, mtime_nanos) = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| (duration.as_secs() as i64, duration.subsec_nanos()))
+            .unwrap_or((0, 0));
+        Self {
+            dev,
+            ino,
+            len: metadata.len(),
+            mtime_secs,
+            mtime_nanos,
+        }
+    }
+
+    fn identity(self, canonical_path: PathBuf) -> SourceFileIdentity {
+        SourceFileIdentity {
+            canonical_path,
+            dev: self.dev,
+            ino: self.ino,
+            len: self.len,
+            mtime_secs: self.mtime_secs,
+            mtime_nanos: self.mtime_nanos,
+        }
+    }
+
+    /// True when this still describes exactly the sealed [`SourceFileIdentity`].
+    fn matches(&self, expected: &SourceFileIdentity) -> bool {
+        self.dev == expected.dev
+            && self.ino == expected.ino
+            && self.len == expected.len
+            && self.mtime_secs == expected.mtime_secs
+            && self.mtime_nanos == expected.mtime_nanos
     }
 }
 
-/// True when `metadata` still describes exactly the sealed [`SourceFileIdentity`].
-fn identity_matches(expected: &SourceFileIdentity, metadata: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
+#[cfg(unix)]
+pub(crate) fn file_stat(path: &Path) -> io::Result<FileStat> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok(FileStat::from_metadata(&metadata, metadata.dev(), metadata.ino()))
+}
+
+/// Windows has no `st_dev`/`st_ino`: the volume serial number and the NTFS/ReFS
+/// file index from `GetFileInformationByHandle` play their role, so a file
+/// replaced at the sealed name with the same length (and an mtime equal at the
+/// clock tick NTFS records) is still a different identity. The handle is opened
+/// without data access and with every share mode, so it never blocks writers.
+#[cfg(windows)]
+pub(crate) fn file_stat(path: &Path) -> io::Result<FileStat> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4; // READ | WRITE | DELETE
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // SAFETY: `file` is a live handle for the call and `info` is a correctly
+    // sized, writable BY_HANDLE_FILE_INFORMATION.
+    let info = unsafe {
+        let mut info = std::mem::zeroed::<ByHandleFileInformation>();
+        if GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        info
     };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0, 0);
-    let (mtime_secs, mtime_nanos) = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| (duration.as_secs() as i64, duration.subsec_nanos()))
-        .unwrap_or((0, 0));
-    dev == expected.dev
-        && ino == expected.ino
-        && metadata.len() == expected.len
-        && mtime_secs == expected.mtime_secs
-        && mtime_nanos == expected.mtime_nanos
+    let ino = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    Ok(FileStat::from_metadata(
+        &metadata,
+        u64::from(info.volume_serial_number),
+        ino,
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn file_stat(path: &Path) -> io::Result<FileStat> {
+    Ok(FileStat::from_metadata(&std::fs::metadata(path)?, 0, 0))
 }
 
 /// Re-check a sealed identity on the read path in one `stat`, with no path
@@ -569,14 +639,14 @@ fn identity_matches(expected: &SourceFileIdentity, metadata: &std::fs::Metadata)
 /// name — the case `descriptor_rejects_source_identity_change` and
 /// `compact_qwen4_ple_range_rejects_identity_change_and_truncation` pin.
 pub(crate) fn verify_path_identity(expected: &SourceFileIdentity) -> Result<(), SourceError> {
-    let metadata = std::fs::metadata(&expected.canonical_path)
+    let stat = file_stat(&expected.canonical_path)
         .map_err(|source| SourceError::Io { offset: 0, source })?;
-    if identity_matches(expected, &metadata) {
+    if stat.matches(expected) {
         return Ok(());
     }
     Err(SourceError::IdentityChanged {
         expected: expected.clone(),
-        actual: identity_from_metadata(expected.canonical_path.clone(), &metadata),
+        actual: stat.identity(expected.canonical_path.clone()),
     })
 }
 
