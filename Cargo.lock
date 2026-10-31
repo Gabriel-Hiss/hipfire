@@ -1277,6 +1277,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hipfire-arch-bonsai"
+version = "0.4.4"
+dependencies = [
+ "half",
+ "hip-bridge",
+ "hipfire-config",
+ "hipfire-runtime",
+ "rdna-compute",
+ "serde_json",
+]
+
+[[package]]
 name = "hipfire-arch-cohere2moe"
 version = "0.4.4"
 dependencies = [

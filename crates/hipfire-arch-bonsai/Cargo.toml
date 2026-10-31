@@ -1,0 +1,18 @@
+[package]
+name = "hipfire-arch-bonsai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismML Ternary Bonsai 2 (Qwen3.8 hybrid, PTQ1_0 ternary weights, Prism Hadamard folding) served straight from its llama.cpp GGUF"
+
+[features]
+default = ["deltanet"]
+deltanet = ["hipfire-runtime/deltanet", "rdna-compute/deltanet"]
+
+[dependencies]
+hipfire-config = { path = "../hipfire-config" }
+hipfire-runtime = { path = "../hipfire-runtime" }
+hip-bridge = { path = "../hip-bridge" }
+rdna-compute = { path = "../rdna-compute" }
+serde_json.workspace = true
+half.workspace = true
