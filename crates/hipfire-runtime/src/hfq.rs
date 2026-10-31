@@ -40,6 +40,9 @@ use std::sync::Arc;
 /// rejection is why an updated reader is required for repaired artifacts.
 const HFQ_METADATA_OVERLAY_FLAG: u32 = 1 << 31;
 const HFQ_BASE_FORMAT_VERSION: u32 = 1;
+/// HFQ `quant_type` of a PTQ1_0 tensor read from a GGUF: the GGUF type number
+/// itself, which no HFQ codec uses.
+pub const PTQ1_QUANT_TYPE: u8 = 143;
 const HFQ_METADATA_OVERLAY_SCHEMA: u32 = 1;
 const HFQ_METADATA_OVERLAY_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Footer layout: metadata bytes, u64 length, u32 schema, 32-byte SHA-256,
@@ -1381,6 +1384,125 @@ impl HfqFile {
         }
 
         Ok(me)
+    }
+
+    /// Present a GGUF file as an HFQ source without converting it: every
+    /// tensor keeps its GGUF bytes and absolute file range, the metadata JSON
+    /// carries the whole GGUF key/value table under `gguf_meta` (the shape
+    /// `Tokenizer::from_hfq_metadata` and the chat-template resolver read),
+    /// and the shape is listed outermost first like every HFQ tensor.
+    ///
+    /// Only GGUFs a direct-load architecture exists for are admitted: today the
+    /// PrismML Ternary Bonsai 2 family (`qwen35` with `prism.hadamard.*`
+    /// metadata and PTQ1_0 weights), stamped
+    /// [`crate::arch_mapping::PRISM_BONSAI_ARCH_ID`]. Other GGUFs are refused
+    /// with the conversion command instead of being misrouted.
+    pub fn open_gguf(path: &Path) -> std::io::Result<Self> {
+        let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+        let gguf = crate::gguf::GgufFile::open(path)?;
+        let file = File::open(path)?;
+        let source_file_identity = capture_file_identity(path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let mmap = unsafe { Mmap::map(&file)? };
+        let file_len = mmap.len();
+
+        let arch = gguf
+            .meta_str("general.architecture")
+            .unwrap_or("")
+            .to_string();
+        let has_ptq1 = gguf
+            .tensors
+            .iter()
+            .any(|t| t.dtype == crate::gguf::GgmlType::PTQ1_0);
+        let prism = gguf.meta("prism.hadamard.version").is_some();
+        if !(arch == "qwen35" && prism && has_ptq1) {
+            return Err(invalid(format!(
+                "{}: hipfire loads GGUF directly only for PrismML Ternary Bonsai 2 (qwen35, \
+                 prism.hadamard, PTQ1_0); this file is architecture '{arch}'. Convert it with \
+                 `hipfire-quantize --input <file.gguf>` instead",
+                path.display()
+            )));
+        }
+
+        let mut tensors = Vec::with_capacity(gguf.tensors.len());
+        let mut tensor_map = HashMap::new();
+        for t in &gguf.tensors {
+            use crate::gguf::GgmlType as G;
+            let (quant_type, group_size) = match t.dtype {
+                G::F32 => (2u8, 0u32),
+                G::F16 => (1, 0),
+                G::BF16 => (16, 0),
+                G::PTQ1_0 => (PTQ1_QUANT_TYPE, 128),
+                other => {
+                    return Err(invalid(format!(
+                        "{}: tensor '{}' has GGUF type {other:?}, which the Bonsai direct load does not read",
+                        path.display(),
+                        t.name
+                    )))
+                }
+            };
+            let data_offset = gguf.tensor_data_offset + t.offset;
+            let data_size = t.byte_size();
+            if data_offset
+                .checked_add(data_size)
+                .is_none_or(|end| end > file_len)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "{}: tensor '{}' extends past the end of the file; the download is incomplete",
+                        path.display(),
+                        t.name
+                    ),
+                ));
+            }
+            if tensor_map.insert(t.name.clone(), tensors.len()).is_some() {
+                return Err(invalid(format!(
+                    "{}: duplicate tensor '{}'",
+                    path.display(),
+                    t.name
+                )));
+            }
+            tensors.push(HfqTensorInfo {
+                name: t.name.clone(),
+                quant_type,
+                shape: t.shape.iter().rev().map(|&d| d as u32).collect(),
+                group_size,
+                data_offset,
+                data_size,
+            });
+        }
+
+        let gguf_meta: serde_json::Map<String, serde_json::Value> = gguf
+            .metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), crate::gguf::meta_value_to_json(v)))
+            .collect();
+        let metadata_json = serde_json::json!({
+            "architecture": arch,
+            "source": "gguf",
+            "gguf_meta": gguf_meta,
+        })
+        .to_string();
+
+        Ok(Self {
+            _file: Arc::new(file),
+            path: path.to_path_buf(),
+            source_file_identity,
+            mmap: Some(mmap),
+            format_version: HFQ_BASE_FORMAT_VERSION,
+            arch_id: crate::arch_mapping::PRISM_BONSAI_ARCH_ID,
+            metadata_json,
+            tensors,
+            mq4v2_symmetric: false,
+            tensor_map,
+            pread_buf: std::cell::RefCell::new(Vec::new()),
+            evict_page_cache: true,
+            pages_resident_memo: std::cell::Cell::new(0),
+            overlay: None,
+            data_offset: gguf.tensor_data_offset as u64,
+            ple_rows: None,
+        })
     }
 
     /// Drop the mmap to free the virtual address mapping. After this call,

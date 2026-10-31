@@ -15,6 +15,12 @@
 //! claimed by `Carrier::claims_arch_id`. Changing any assignment is a
 //! wire-format / routing break, so keep them byte-identical.
 
+/// PrismML Ternary Bonsai 2 loaded straight from its PTQ1_0 GGUF
+/// (`hipfire-arch-bonsai`). Not keyed by a `model_type`: the GGUF says
+/// `qwen35`, and `HfqFile::open_gguf` stamps this id when the file also
+/// carries `prism.hadamard.*` and PTQ1_0 weights.
+pub const PRISM_BONSAI_ARCH_ID: u32 = 24;
+
 /// Canonical executable `model_type` (HF) / `general.architecture` (GGUF) →
 /// `arch_id`.
 ///

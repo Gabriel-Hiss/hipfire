@@ -47,6 +47,8 @@ pub enum GgmlType {
     F64 = 28,
     IQ1M = 29,
     BF16 = 30,
+    /// PrismML ternary, group 128 (28 B blocks). See `rdna_compute::ptq1`.
+    PTQ1_0 = 143,
 }
 
 impl GgmlType {
@@ -68,6 +70,7 @@ impl GgmlType {
             14 => Some(Self::Q6K),
             15 => Some(Self::Q8K),
             30 => Some(Self::BF16),
+            143 => Some(Self::PTQ1_0),
             _ => None,
         }
     }
@@ -78,6 +81,7 @@ impl GgmlType {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => 256,
+            Self::PTQ1_0 => 128,
             _ => 32,
         }
     }
@@ -99,6 +103,7 @@ impl GgmlType {
             Self::Q5K => 2 + 2 + 12 + 128 + 32, // 176: d(2) + dmin(2) + scales(12) + qs(128) + qh(32)
             Self::Q6K => 128 + 64 + 16 + 2,     // ~210
             Self::Q8K => 256 + 2 + 32,          // ~290 (not commonly used)
+            Self::PTQ1_0 => 28,
             _ => 0,
         }
     }
@@ -287,6 +292,34 @@ impl GgufFile {
 
     pub fn meta_str(&self, key: &str) -> Option<&str> {
         self.meta(key).and_then(|v| v.as_str())
+    }
+}
+
+/// True when `path` is a regular file that starts with the GGUF magic.
+pub fn is_gguf_file(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|()| u32::from_le_bytes(magic) == GGUF_MAGIC)
+}
+
+/// GGUF metadata value as JSON, the shape `hipfire-quantize` writes under
+/// `gguf_meta` (arrays stay arrays so tokenizer tables re-parse).
+pub fn meta_value_to_json(v: &MetaValue) -> serde_json::Value {
+    match v {
+        MetaValue::U8(x) => (*x).into(),
+        MetaValue::I8(x) => (*x).into(),
+        MetaValue::U16(x) => (*x).into(),
+        MetaValue::I16(x) => (*x).into(),
+        MetaValue::U32(x) => (*x).into(),
+        MetaValue::I32(x) => (*x).into(),
+        MetaValue::F32(x) => (*x).into(),
+        MetaValue::Bool(x) => (*x).into(),
+        MetaValue::String(s) => s.clone().into(),
+        MetaValue::U64(x) => (*x).into(),
+        MetaValue::I64(x) => (*x).into(),
+        MetaValue::F64(x) => (*x).into(),
+        MetaValue::Array(a) => serde_json::Value::Array(a.iter().map(meta_value_to_json).collect()),
     }
 }
 

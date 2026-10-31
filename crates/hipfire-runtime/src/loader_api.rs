@@ -19,16 +19,21 @@ pub enum ModelSource {
 }
 
 impl ModelSource {
-    /// Open a model from either an HFQ file or a safetensors directory
-    /// based on whether `path` is a file or directory.
+    /// Open a model from an HFQ file, a GGUF file a direct-load architecture
+    /// exists for (see [`HfqFile::open_gguf`]) or a safetensors directory.
     pub fn from_path(path: &str) -> Result<Self, String> {
-        if Path::new(path).is_dir() {
+        let p = Path::new(path);
+        if p.is_dir() {
             Ok(ModelSource::Dir(
-                SafetensorsSource::open(Path::new(path)).map_err(|e| format!("{e:?}"))?,
+                SafetensorsSource::open(p).map_err(|e| format!("{e:?}"))?,
+            ))
+        } else if crate::gguf::is_gguf_file(p) {
+            Ok(ModelSource::Hfq(
+                HfqFile::open_gguf(p).map_err(|e| format!("{e}"))?,
             ))
         } else {
             Ok(ModelSource::Hfq(
-                HfqFile::open(Path::new(path)).map_err(|e| format!("{e}"))?,
+                HfqFile::open(p).map_err(|e| format!("{e}"))?,
             ))
         }
     }
