@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (0.4.5)
+
+- **PrismML Ternary Bonsai 2 (`prism-ml/Ternary-Bonsai-2-27B-gguf`, PTQ1_0) runs from its llama.cpp GGUF, no conversion (arch 24, `hipfire-arch-bonsai`; not wired to `run`/`serve` yet, driven by the `bonsai_bench` example).** The PTQ1_0 blocks are used as stored; the decode GEMV's digit-plane decoder is proven equal to llama.cpp's in `lean/Ptq1`. Decode is one captured hipGraph of chained GEMV launches. Prefill runs the prompt in 1024-token chunks: a WMMA GEMM decodes each weight block to fp16 in LDS once per 256 tokens (64 for prompts of at most 64 tokens), the FFN gate/up GEMM applies SwiGLU in its epilogue, the delta-net recurrence keeps its state on chip across the chunk, and full attention takes the gfx11 FA2 route. RX 7900 GRE (gfx1100), fresh process per run, greedy: decode 60-67 tok/s; prefill 1025-1035 tok/s at 974 tokens (three runs), 1053 at 2094, 612 at 142, 224 at 24, against 65-68 tok/s token by token. **NUMERIC:** prefill multiplies fp16 activations where decode uses q8, so it does not match token-by-token decode bit for bit; last-token logits agree to cosine >= 0.99997 and KL <= 2.4e-4 with identical top-10 and 32 of 32 greedy tokens (one chunk, two prefill calls, three chunks).
+
 ## v0.4.4 — 2026-10-27
 
 - **Developer: Qwen3.5 AR hipGraph / Redline replay refuses int8, int8c and hfq4 KV caches (HIPF-192).** `attention_int8c_f16_kv` / `attention_int8_kv` / `attention_hfq4_kv` size their block and LDS (`scores[seq_len]`) from the host `seq_len`, which a replay freezes at the capture position, so per-token decode past ~256-511 positions went degenerate (one argmax every position). `ar_graph_eligible_for_kv` now refuses those tiers, which then decode eagerly. No `KvMode` builds these tiers, so production routes are unaffected; contributor-measured on gfx1151 qwen3.5-9b.mq4 int8c/int8 at 600 rows: logits bitwise equal to `HIPFIRE_GRAPH=0 HIPFIRE_AR_GRAPH=0`. (#1004, @fivetide)
