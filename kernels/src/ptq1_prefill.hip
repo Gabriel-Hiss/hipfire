@@ -814,3 +814,404 @@ extern "C" __global__ __launch_bounds__(32) void bonsai_attn_qk_batch(
         for (int j = 0; j < 8; j++) gd[lane + 32 * j] = g[lane + 32 * j];
     }
 }
+
+// ---------------------------------------------------------------------------
+// Bonsai prefill attention: H24 / KV4 / D256, q8_0 K/V cache, causal, the T
+// queries at positions pos0 .. pos0 + T - 1 (keys 0 .. pos0 + T - 1 are in the
+// cache). One workgroup per (16 query positions, KV head): 96 query rows,
+// six compute waves (one per query head) and two helper waves that
+// dequantize the K/V tiles into LDS while the compute waves work:
+//   phase A: compute QK(t) from the K plane | helpers fill V(t)
+//   phase B: compute softmax + PV(t) from V | helpers fill K(t + 1)
+//
+// WMMA mapping (gfx11 wave32, C[i][n] = sum_k A[i][k] B[n][k], lanes r and
+// r + 16 supply the same A/B row, acc[j] at lane l = C[2j + (l >> 4)][l & 15]):
+//   QK: S^T = K Q^T, A = K rows (keys), B = Q rows (queries): lane (q, h)
+//       holds S[query q][key 2j + h] of each 16-key subtile.
+//   PV: O^T += V^T P^T, A = V^T rows (dims), B = P rows: each lane builds its
+//       query's full 16-key P row from its own eight values and its partner's
+//       (lane ^ 16, v_permlanex16) with the keys ordered [even | odd], the order
+//       the V^T plane stores them in, so no transpose is needed.
+// Q arrives in f16 pre-scaled by log2(e) / sqrt(256), so softmax is the raw
+// v_exp_f32 of the score. O is rescaled lazily: the reference max moves only
+// when a row's max exceeds it by more than 8 (P <= 256, exact in f16), which
+// skips nearly every rescale on long contexts.
+// Measured on gfx1100, 1024 queries at 32K context, sustained (the clock
+// settles near 2.2 GHz): 46 TOPS against 35 for attention_q8_0_fa2_gqa_gfx1100.
+// Without WMMAs that kernel still ran two thirds of its time (softmax, P
+// reconstruction, per-subtile rescales). Tried and not kept: two heads x 128
+// dims per wave with partial scores exchanged through LDS (half the fragment
+// reads, but 62 KB of LDS: 43 TOPS); CU mode (45); Q in fragment order (no
+// change); V fragments read a step ahead (no change); XOR-swizzled planes (one
+// address register per fragment, the kernel spilled).
+// LDS: K plane [KT keys][256 dims] f16 and V^T plane [256 dims][KT keys] f16,
+// rows padded by 16 bytes (528 and KT * 2 + 16) so the 16 rows of a fragment
+// read start in 16 distinct 16-byte bank slots, and every fragment address is
+// one per-lane base plus an immediate (an XOR swizzle made each fragment's
+// address its own register: 128 of them, and the kernel spilled).
+// ---------------------------------------------------------------------------
+#define BFA_ROW_B 1088  // bytes per cache position: 4 heads x 8 blocks x 34
+
+typedef _Float16 bfa_half2 __attribute__((ext_vector_type(2)));
+union bfa_pk {
+    uint32_t u;
+    bfa_half2 h;
+};
+union bfa_frag {
+    half16 h;
+    uint4 q[2];
+};
+
+// Two codes (bytes `sel` of tb, biased by ^0x80 and widened to f16 1024 + c)
+// times the f16 scale pair s2: exactly round(scale * code) per half.
+__device__ __forceinline__ uint32_t bfa_deq2(uint32_t tb, uint32_t sel, uint32_t s2) {
+    bfa_pk a, s;
+    a.u = __builtin_amdgcn_perm(0x64646464u, tb, sel);
+    s.u = s2;
+    const bfa_half2 bias = {(_Float16)1152.0f, (_Float16)1152.0f};
+    a.h = (a.h - bias) * s.h;
+    return a.u;
+}
+
+// Raw q8_0 block (scale, eight code dwords) of `key`. Past `keys` the scale is
+// zero, which zeroes the dequantized values whatever the codes are.
+// Offsets are 32-bit: a 262,144-position cache is 285 MB.
+__device__ __forceinline__ void bfa_load_blk(const unsigned char* __restrict__ cache, int key, int keys,
+                                             int kvh, int b, uint32_t& s, uint32_t (&u)[8]) {
+    const unsigned off = (unsigned)min(key, keys - 1) * BFA_ROW_B + (unsigned)(kvh * 8 + b) * 34u;
+    const unsigned char* p = cache + off;
+    const uint32_t sv = (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+    s = key < keys ? sv : 0u;
+#pragma unroll
+    for (int w = 0; w < 8; w++) __builtin_memcpy(&u[w], p + 2 + 4 * w, 4);
+}
+
+#define BFA_KROW 528  // bytes per K plane row: 512 + 16 padding
+
+template <int KT>
+struct BfaGeo {
+    static constexpr int S = KT / 16;                   // 16-key subtiles per tile
+    static constexpr int VROW = KT * 2 + 16;            // bytes per V^T row (padded)
+    static constexpr int KBYTES = KT * BFA_KROW;        // K plane bytes
+    static constexpr int LDS = KBYTES + 256 * VROW;     // dynamic LDS bytes
+    static constexpr int KITEMS = KT * 8 / 64;          // K (key, block) items per helper lane
+    static constexpr int VITEMS = KT * 4 / 64;          // V (key pair, block) items per helper lane
+};
+
+// K item idx: key idx % KT, block idx / KT -> four 16-byte chunks.
+template <int KT>
+__device__ __forceinline__ void bfa_store_k(unsigned char* Kpl, int idx, uint32_t s, const uint32_t (&u)[8]) {
+    const int kk = idx % KT, b = idx / KT;
+    const uint32_t s2 = s | (s << 16);
+    uint4* row = (uint4*)(Kpl + kk * BFA_KROW);
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        const uint32_t t0 = u[2 * c] ^ 0x80808080u, t1 = u[2 * c + 1] ^ 0x80808080u;
+        row[4 * b + c] = make_uint4(bfa_deq2(t0, 0x04010400u, s2), bfa_deq2(t0, 0x04030402u, s2),
+                                                  bfa_deq2(t1, 0x04010400u, s2), bfa_deq2(t1, 0x04030402u, s2));
+    }
+}
+
+// V item idx: key pair p = idx % (KT / 2) (keys k, k + 2 of one parity in a
+// subtile), block b = idx / (KT / 2) -> 32 dwords, one per dim.
+template <int KT>
+__device__ __forceinline__ void bfa_pair_keys(int idx, int& k) {
+    const int p = idx % (KT / 2);
+    k = (p >> 3) * 16 + 4 * (p & 3) + ((p >> 2) & 1);
+}
+
+template <int KT>
+__device__ __forceinline__ void bfa_store_v(unsigned char* Vpl, int idx, uint32_t s01, const uint32_t (&u0)[8],
+                                            const uint32_t (&u1)[8]) {
+    using G = BfaGeo<KT>;
+    const int p = idx % (KT / 2), b = idx / (KT / 2);
+    const int sub = p >> 3, par = (p >> 2) & 1, uu = p & 3;
+#pragma unroll
+    for (int w = 0; w < 8; w++) {
+        const uint32_t xl = __builtin_amdgcn_perm(u1[w], u0[w], 0x05010400u) ^ 0x80808080u;
+        const uint32_t xh = __builtin_amdgcn_perm(u1[w], u0[w], 0x07030602u) ^ 0x80808080u;
+        const uint32_t dw[4] = {bfa_deq2(xl, 0x04010400u, s01), bfa_deq2(xl, 0x04030402u, s01),
+                                bfa_deq2(xh, 0x04010400u, s01), bfa_deq2(xh, 0x04030402u, s01)};
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            const int d = b * 32 + 4 * w + c;
+            uint32_t* row = (uint32_t*)(Vpl + d * G::VROW);
+            row[(2 * sub + par) * 4 + uu] = dw[c];
+        }
+    }
+}
+
+// With gridDim.z > 1 the key tiles are split into gridDim.z contiguous ranges
+// (blockIdx.z): each split writes its unnormalized O, reference max and sum
+// to `part` ([split][row][head][258]) and bonsai_fa_merge combines them.
+template <int KT>
+__device__ __forceinline__ void bfa_body(const _Float16* __restrict__ q16, const unsigned char* __restrict__ kc,
+                                         const unsigned char* __restrict__ vc, float* __restrict__ out,
+                                         float* __restrict__ part, int pos0, int T) {
+    using G = BfaGeo<KT>;
+    constexpr int S = G::S;
+    extern __shared__ __attribute__((aligned(16))) unsigned char bfa_lds[];
+    unsigned char* Kpl = bfa_lds;
+    unsigned char* Vpl = bfa_lds + G::KBYTES;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int ml = lane & 15, half = lane >> 4;
+    const int kvh = blockIdx.y;
+    const int pb = gridDim.x - 1 - blockIdx.x;  // heaviest (latest) positions first
+    const int r_lo = pb * 16, r_hi = min(r_lo + 15, T - 1);
+    const int pos_lo = pos0 + r_lo;
+    const int keys = pos0 + r_hi + 1;
+    const int ntiles = (keys + KT - 1) / KT;
+    const int per = (ntiles + gridDim.z - 1) / gridDim.z;
+    const int t0 = min((int)blockIdx.z * per, ntiles), t1 = min(t0 + per, ntiles);
+
+    if (wave >= 6) {
+        // ---- helper waves: dequantize K(t + 1) and V(t) into LDS ----
+        const int hl = tid - 192;
+        // Raw tiles are loaded two tiles ahead (double register buffers): one
+        // tile of compute does not cover a VRAM miss on long contexts.
+        uint32_t ks[2][G::KITEMS], ku[2][G::KITEMS][8];
+        uint32_t vs[2][G::VITEMS], vu0[2][G::VITEMS][8], vu1[2][G::VITEMS][8];
+        auto load_k = [&](int t, int b) {
+#pragma unroll
+            for (int i = 0; i < G::KITEMS; i++) {
+                const int idx = hl + 64 * i;
+                bfa_load_blk(kc, t * KT + idx % KT, keys, kvh, idx / KT, ks[b][i], ku[b][i]);
+            }
+        };
+        auto load_v = [&](int t, int b) {
+#pragma unroll
+            for (int i = 0; i < G::VITEMS; i++) {
+                const int idx = hl + 64 * i;
+                int k;
+                bfa_pair_keys<KT>(idx, k);
+                uint32_t s0, s1;
+                bfa_load_blk(vc, t * KT + k, keys, kvh, idx / (KT / 2), s0, vu0[b][i]);
+                bfa_load_blk(vc, t * KT + k + 2, keys, kvh, idx / (KT / 2), s1, vu1[b][i]);
+                vs[b][i] = s0 | (s1 << 16);
+            }
+        };
+        auto store_k = [&](int b) {
+#pragma unroll
+            for (int i = 0; i < G::KITEMS; i++) bfa_store_k<KT>(Kpl, hl + 64 * i, ks[b][i], ku[b][i]);
+        };
+        auto store_v = [&](int b) {
+#pragma unroll
+            for (int i = 0; i < G::VITEMS; i++) bfa_store_v<KT>(Vpl, hl + 64 * i, vs[b][i], vu0[b][i], vu1[b][i]);
+        };
+        // Buffer i & 1 holds tile t0 + i.
+        if (t0 < t1) {
+            load_k(t0, 0);
+            store_k(0);
+            load_v(t0, 0);
+        }
+        if (t0 + 1 < t1) {
+            load_k(t0 + 1, 1);
+            load_v(t0 + 1, 1);
+        }
+        if (t0 + 2 < t1) load_k(t0 + 2, 0);
+        __syncthreads();  // B0: K(t0) in the plane
+        for (int t = t0; t < t1; t++) {
+            const int b = (t - t0) & 1;
+            if (b) store_v(1);
+            else store_v(0);
+            if (t + 2 < t1) {
+                if (b) load_v(t + 2, 1);
+                else load_v(t + 2, 0);
+            }
+            __syncthreads();  // B1: V(t) in the plane, K(t) consumed
+            if (t + 1 < t1) {
+                if (b) store_k(0);
+                else store_k(1);
+                if (t + 3 < t1) {
+                    if (b) load_k(t + 3, 0);
+                    else load_k(t + 3, 1);
+                }
+            }
+            __syncthreads();  // B2: K(t + 1) in the plane, V(t) consumed
+        }
+        return;
+    }
+
+    // ---- compute waves: one query head, 16 query rows ----
+    const int head = kvh * 6 + wave;
+    const int row = min(r_lo + ml, T - 1);  // rows past T compute row T - 1 and are not stored
+    const int pos_q = pos0 + row;
+    const int qoff0 = row * 6144 + head * 256;
+    const uint4* kbase = (const uint4*)(Kpl + ml * BFA_KROW);  // key s * 16 + ml at + s * 16 rows
+    const uint4* vbase = (const uint4*)(Vpl + ml * G::VROW);   // dim dc * 16 + ml at + dc * 16 rows
+    float8 O[16];
+#pragma unroll
+    for (int dc = 0; dc < 16; dc++)
+#pragma unroll
+        for (int j = 0; j < 8; j++) O[dc][j] = 0.0f;
+    float m_ref = -INFINITY, l_sum = 0.0f;
+    __syncthreads();  // B0
+    for (int t = t0; t < t1; t++) {
+        const int kt = t * KT;
+        // ---- QK ----
+        float8 sacc[S];
+#pragma unroll
+        for (int s = 0; s < S; s++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) sacc[s][j] = 0.0f;
+        // Q is the same every tile; an opaque offset keeps the compiler from
+        // hoisting all 16 fragments (128 VGPRs) out of the tile loop.
+        int qoff = qoff0;
+        asm volatile("" : "+v"(qoff));
+        const uint4* qrow = (const uint4*)(q16 + qoff);
+        bfa_frag qa, qb;
+        qa.q[0] = qrow[0];
+        qa.q[1] = qrow[1];
+        // K fragments are read one dim chunk ahead so the LDS latency hides
+        // behind the current chunk's WMMAs.
+        bfa_frag ka[S], kb[S];
+#pragma unroll
+        for (int s = 0; s < S; s++) {
+            const uint4* krow = kbase + s * 16 * (BFA_KROW / 16);
+            ka[s].q[0] = krow[0];
+            ka[s].q[1] = krow[1];
+        }
+#pragma unroll
+        for (int dc = 0; dc < 16; dc++) {
+            __builtin_amdgcn_sched_barrier(0);
+            if (dc < 15) {
+                qb.q[0] = qrow[2 * dc + 2];
+                qb.q[1] = qrow[2 * dc + 3];
+#pragma unroll
+                for (int s = 0; s < S; s++) {
+                    const uint4* krow = kbase + s * 16 * (BFA_KROW / 16);
+                    kb[s].q[0] = krow[2 * dc + 2];
+                    kb[s].q[1] = krow[2 * dc + 3];
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < S; s++)
+                sacc[s] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka[s].h, qa.h, sacc[s]);
+            qa = qb;
+#pragma unroll
+            for (int s = 0; s < S; s++) ka[s] = kb[s];
+        }
+        __syncthreads();  // B1
+        // ---- softmax (scores are already log2-scaled) ----
+        if (kt + KT - 1 > pos_lo) {
+#pragma unroll
+            for (int s = 0; s < S; s++)
+#pragma unroll
+                for (int j = 0; j < 8; j++)
+                    if (kt + s * 16 + 2 * j + half > pos_q) sacc[s][j] = -INFINITY;
+        }
+        float mx = -INFINITY;
+#pragma unroll
+        for (int s = 0; s < S; s++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) mx = fmaxf(mx, sacc[s][j]);
+        mx = fmaxf(mx, __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, mx),
+                                                                               __builtin_bit_cast(int, mx),
+                                                                               0x76543210, 0xfedcba98, false, false)));
+        const bool need = mx > m_ref + 8.0f;
+        if (__builtin_amdgcn_ballot_w32(need)) {
+            const float m_new = need ? mx : m_ref;
+            const float alpha = m_ref == -INFINITY ? 0.0f : __builtin_amdgcn_exp2f(m_ref - m_new);
+            l_sum *= alpha;
+#pragma unroll
+            for (int dc = 0; dc < 16; dc++) O[dc] *= alpha;
+            m_ref = m_new;
+        }
+        const float mref = m_ref == -INFINITY ? 0.0f : m_ref;
+        float sum = 0.0f;
+        half16 prow[S];
+#pragma unroll
+        for (int s = 0; s < S; s++) {
+            uint32_t d[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float e0 = __builtin_amdgcn_exp2f(sacc[s][2 * i] - mref), e1 = __builtin_amdgcn_exp2f(sacc[s][2 * i + 1] - mref);
+                sum += e0 + e1;
+                bfa_pk p;
+                p.h = (bfa_half2){(_Float16)e0, (_Float16)e1};
+                d[i] = p.u;
+            }
+            uint32_t x[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) x[i] = __builtin_amdgcn_permlanex16(d[i], d[i], 0x76543210, 0xfedcba98, false, false);
+            union {
+                half16 h;
+                uint32_t w[8];
+            } pr;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                pr.w[i] = half ? x[i] : d[i];
+                pr.w[4 + i] = half ? d[i] : x[i];
+            }
+            prow[s] = pr.h;
+        }
+        sum += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, sum),
+                                                                       __builtin_bit_cast(int, sum),
+                                                                       0x76543210, 0xfedcba98, false, false));
+        l_sum += sum;
+        // ---- PV ----
+#pragma unroll
+        for (int s = 0; s < S; s++) {
+#pragma unroll
+            for (int dc = 0; dc < 16; dc++) {
+                if ((dc & 3) == 0) __builtin_amdgcn_sched_barrier(0);
+                const uint4* vrow = vbase + dc * 16 * (G::VROW / 16);
+                bfa_frag vf;
+                vf.q[0] = vrow[2 * s];
+                vf.q[1] = vrow[2 * s + 1];
+                O[dc] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf.h, prow[s], O[dc]);
+            }
+        }
+        __syncthreads();  // B2
+    }
+    if (r_lo + ml >= T) return;
+    if (gridDim.z == 1) {
+        const float inv = 1.0f / l_sum;
+        float* orow = out + (size_t)row * 6144 + head * 256;
+#pragma unroll
+        for (int dc = 0; dc < 16; dc++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) orow[dc * 16 + 2 * j + half] = O[dc][j] * inv;
+    } else {
+        float* prow_out = part + (((size_t)blockIdx.z * T + row) * 24 + head) * 258;
+#pragma unroll
+        for (int dc = 0; dc < 16; dc++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) prow_out[dc * 16 + 2 * j + half] = O[dc][j];
+        if (half == 0) {
+            prow_out[256] = m_ref;
+            prow_out[257] = l_sum;
+        }
+    }
+}
+
+// Combines the gridDim.z splits of bonsai_fa_prefill: one thread per output
+// element, grid (T * 24), block 256.
+extern "C" __global__ __launch_bounds__(256) void bonsai_fa_merge(const float* __restrict__ part,
+                                                                  float* __restrict__ out, int T, int splits) {
+    const size_t rh = blockIdx.x;  // row * 24 + head
+    const int d = threadIdx.x;
+    float M = -INFINITY;
+    for (int s = 0; s < splits; s++) M = fmaxf(M, part[((size_t)s * T * 24 + rh) * 258 + 256]);
+    float num = 0.0f, den = 0.0f;
+    for (int s = 0; s < splits; s++) {
+        const float* p = part + ((size_t)s * T * 24 + rh) * 258;
+        const float m = p[256];
+        // A split whose keys were all masked has m = -inf and adds nothing.
+        const float w = m == -INFINITY ? 0.0f : exp2f(m - M);
+        num += w * p[d];
+        den += w * p[257];
+    }
+    out[rh * 256 + d] = num / den;
+}
+
+// Grid (ceil(T / 16), 4, splits), block 256, dynamic LDS BfaGeo<KT>::LDS bytes.
+#define BFA_KERNEL(name, KT)                                                                                       \
+    extern "C" __global__ __launch_bounds__(256) void name(const _Float16* __restrict__ q16,                      \
+                                                           const unsigned char* __restrict__ kc,                  \
+                                                           const unsigned char* __restrict__ vc,                  \
+                                                           float* __restrict__ out, float* __restrict__ part,     \
+                                                           int pos0, int T) {                                     \
+        bfa_body<KT>(q16, kc, vc, out, part, pos0, T);                                                             \
+    }
+BFA_KERNEL(bonsai_fa_prefill_kt32, 32)
