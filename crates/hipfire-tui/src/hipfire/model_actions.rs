@@ -335,7 +335,10 @@ fn remove_inner(tag: &str) -> RmOutcome {
 mod tests {
     use super::*;
     use crate::hipfire::ENV_LOCK;
-    use std::{env, fs, os::unix::fs::PermissionsExt, path::Path, path::PathBuf};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::{env, fs, path::Path, path::PathBuf};
 
     #[test]
     fn parse_percent_handles_real_line() {
@@ -380,6 +383,7 @@ mod tests {
     }
 
     /// Fresh scratch dir under the system temp dir, unique per test.
+    #[cfg(unix)]
     fn scratch(name: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!("hipfire-pull-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -391,6 +395,7 @@ mod tests {
     /// `HIPFIRE_CLI_BIN` at it. The env var is process-global and App tests
     /// that don't take `ENV_LOCK` can also spawn the "CLI" (e.g. `serve -d`), so
     /// the script ignores anything but `pull` (fails fast, like no binary).
+    #[cfg(unix)]
     fn install_fake_cli(dir: &Path, body: &str) {
         let script = dir.join("hipfire");
         fs::write(
@@ -402,6 +407,7 @@ mod tests {
         env::set_var("HIPFIRE_CLI_BIN", &script);
     }
 
+    #[cfg(unix)]
     /// Collect events until a terminal one (Done / Failed / Cancelled) or timeout.
     fn collect_until_terminal(handle: &PullHandle, timeout: Duration) -> Vec<PullEvent> {
         let deadline = Instant::now() + timeout;
@@ -421,6 +427,7 @@ mod tests {
         events
     }
 
+    #[cfg(unix)]
     #[test]
     fn pull_runs_noninteractive_with_yes_and_closed_stdin() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -455,6 +462,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn pull_appends_extra_args_after_yes() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -472,6 +480,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn pull_failure_reports_last_stderr_line() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -487,6 +496,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn pull_cancel_kills_and_reaps_child() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -528,6 +538,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn dropping_the_handle_cancels_and_reaps_the_child() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

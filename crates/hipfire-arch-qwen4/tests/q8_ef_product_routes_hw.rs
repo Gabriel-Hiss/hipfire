@@ -296,6 +296,7 @@ fn proc_stat(pid: u32, index: usize) -> Option<u64> {
 
 /// Granted flocks on files named [`HOSTMEM_LOCK`] that `pids` hold, read from
 /// `/proc/locks` through each process's open files: `(pid, mode)`.
+#[cfg(target_os = "linux")]
 fn hostmem_lock_holders(pids: impl Iterator<Item = u32>) -> Vec<(u32, String)> {
     use std::os::unix::fs::MetadataExt;
     let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
@@ -330,6 +331,12 @@ fn hostmem_lock_holders(pids: impl Iterator<Item = u32>) -> Vec<(u32, String)> {
         }
     }
     held
+}
+
+/// `/proc/locks` is Linux-only; elsewhere no holders can be observed.
+#[cfg(not(target_os = "linux"))]
+fn hostmem_lock_holders(_pids: impl Iterator<Item = u32>) -> Vec<(u32, String)> {
+    Vec::new()
 }
 
 /// Why a Flash-Next load must not run here, or `None` inside its own hold:

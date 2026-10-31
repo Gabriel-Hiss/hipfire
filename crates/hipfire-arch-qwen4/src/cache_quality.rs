@@ -2193,6 +2193,10 @@ mod tests {
         ids.iter().flat_map(|id| id.to_le_bytes()).collect()
     }
 
+    /// A path that is absolute on the host (`Path::is_absolute` needs a drive
+    /// prefix on Windows).
+    const ABS: &str = if cfg!(windows) { r"C:\abs" } else { "/abs" };
+
     fn fake_synth(salt: u64, len: usize) -> Vec<u32> {
         (0..len)
             .map(|i| (salt as u32) * 100_000 + i as u32)
@@ -2208,7 +2212,7 @@ mod tests {
             "mode": "native_mtp",
             "turn_end_id": 248046,
             "streams": {
-                "main": {"ids_path": "/abs/main.u32", "sha256": sha},
+                "main": {"ids_path": format!("{ABS}/main.u32"), "sha256": sha},
                 "syn": {"synthetic_salt": 17, "len": 16700},
                 "branch": {
                     "synthetic_salt": 18, "len": 9000,
@@ -2714,9 +2718,10 @@ mod tests {
         assert_eq!(cq_capture_path_from_env(None), Ok(None));
         assert_eq!(cq_capture_path_from_env(Some(OsStr::new(""))), Ok(None));
         assert!(cq_capture_path_from_env(Some(OsStr::new("rel/out.jsonl"))).is_err());
+        let out = format!("{ABS}/out.jsonl");
         assert_eq!(
-            cq_capture_path_from_env(Some(OsStr::new("/abs/out.jsonl"))),
-            Ok(Some(PathBuf::from("/abs/out.jsonl")))
+            cq_capture_path_from_env(Some(OsStr::new(&out))),
+            Ok(Some(PathBuf::from(&out)))
         );
     }
 }

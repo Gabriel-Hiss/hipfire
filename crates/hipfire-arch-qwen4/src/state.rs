@@ -6462,6 +6462,7 @@ mod tests {
 
     /// Committed bytes and covered tokens the demand plan gives after
     /// monotonic requests up to `required` (F32 compact geometry).
+    #[cfg(not(windows))]
     fn expected_vmm(granularity: usize, s: usize, required: usize) -> (usize, usize) {
         let mut bytes = 0;
         let mut tokens = s;
@@ -6484,6 +6485,9 @@ mod tests {
         (bytes * 12, tokens)
     }
 
+    // Windows maps whole VMM reservations up front (`qwen4_vmm_refusal`), so
+    // on-demand growth is a Linux contract.
+    #[cfg(not(windows))]
     #[test]
     fn vmm_context_maps_on_demand_and_refuses_above_admitted() {
         let Some(mut gpu) = try_gpu() else {
@@ -6576,6 +6580,7 @@ mod tests {
     /// After mapping the decode map-ahead target once, per-token ensure calls
     /// for the budgeted decode steps plus the draft rows never grow the
     /// mapping and never move the position.
+    #[cfg(not(windows))]
     #[test]
     fn vmm_map_ahead_target_makes_decode_and_draft_ensures_no_ops() {
         let Some(mut gpu) = try_gpu() else {

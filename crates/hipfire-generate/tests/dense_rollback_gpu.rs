@@ -28,6 +28,7 @@
 //! All tests share one process-global lock: VRAM accounting and fd 1 are
 //! device-/process-global and cannot run concurrently.
 
+#![cfg(unix)]
 #![allow(clippy::all)]
 
 use hipfire_engine::terminal::*;

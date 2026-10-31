@@ -2695,6 +2695,7 @@ mod tests {
     }
 
     /// Fake `hipfire` that appends its arguments to `<dir>/serve-calls.log`.
+    #[cfg(unix)]
     fn fake_cli(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let log = dir.join("serve-calls.log");
@@ -2793,6 +2794,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn health_known_down_without_pid_starts_serve_exactly_once() {
         let _guard = crate::hipfire::ENV_LOCK
@@ -2830,6 +2832,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn health_known_down_with_live_pid_waits_instead_of_spawning() {
         let _guard = crate::hipfire::ENV_LOCK
@@ -3007,6 +3010,7 @@ mod tests {
 
     /// Install a fake CLI that records `"$@"` (one line per call) and exits 1
     /// unless `$1` is `pull`; returns the record path.
+    #[cfg(unix)]
     fn pull_recorder(dir: &std::path::Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let record = dir.join("pull-argv.txt");
@@ -3037,6 +3041,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn p_on_ple_model_opens_chooser_and_enter_passes_ple_and_no_draft() {
         let _guard = crate::hipfire::ENV_LOCK
@@ -3065,6 +3070,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn chooser_defaults_pass_no_extra_flags() {
         let _guard = crate::hipfire::ENV_LOCK
@@ -3081,6 +3087,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn p_on_model_without_ple_or_draft_pulls_immediately() {
         let _guard = crate::hipfire::ENV_LOCK

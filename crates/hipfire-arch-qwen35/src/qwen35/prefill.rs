@@ -11024,10 +11024,11 @@ mod tests {
         let models = std::env::var_os("HIPFIRE_MODELS_DIR")
             .map(std::path::PathBuf::from)
             .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| std::path::Path::new(&home).join(".hipfire/models"))
+                hipfire_config::hipfire_home()
+                    .ok()
+                    .map(|home| home.join("models"))
             })
-            .expect("HOME or HIPFIRE_MODELS_DIR");
+            .expect("HIPFIRE_MODELS_DIR or a hipfire home");
         let require =
             hipfire_config::developer_var_os("HIPFIRE_REQUIRE_INSTALLED_A3B_HFQ").is_some();
         let mut checked = 0;

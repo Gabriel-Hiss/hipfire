@@ -4555,6 +4555,9 @@ mod tests {
                 "names the arch and both VL families: {err}"
             );
         }
+        // Windows refuses automatic VMM KV before the arch matrix
+        // (`vmm_kv_platform_refusal`); these pin the Linux matrix.
+        #[cfg(not(windows))]
         #[test]
         fn automatic_backend_resolves_by_capability_not_source_spelling() {
             let trunk = write_hfq("kv-request", 5, false);
@@ -4653,6 +4656,7 @@ mod tests {
         }
         /// gfx1151 FWHT K overrides refuse without silently falling back.
         /// Explicit legacy and mode-only FWHT fallback remain available.
+        #[cfg(not(windows))]
         #[test]
         fn gfx1151_fwht_k_override_refuses_instead_of_legacy_fallback() {
             let trunk = write_hfq("kv-axis-refusal", 5, false);
@@ -4731,6 +4735,7 @@ mod tests {
             assert!(gfx1201.kv_backend_reason.is_none());
             cleanup(&trunk);
         }
+        #[cfg(not(windows))]
         #[test]
         fn moe_pins_legacy_context_on_discrete_and_sizes_itself_on_uma() {
             let path = write_hfq("moe-capacity", 6, false);
@@ -4811,6 +4816,7 @@ mod tests {
         /// HIPF-34: a safetensors directory (ParoQuant) has no HFQ manifest to
         /// project from and its carrier never remeasures post-weight VRAM, so
         /// it keeps a fixed context under VMM KV instead of being refused.
+        #[cfg(not(windows))]
         #[test]
         fn safetensors_dir_skips_automatic_vmm_sizing() {
             let dir =

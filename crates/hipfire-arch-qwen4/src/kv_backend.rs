@@ -231,8 +231,12 @@ mod tests {
 
     #[test]
     fn vmm_is_refused_off_gfx1151_gfx1201_and_without_the_runtime() {
+        // Windows refuses VMM for every arch before the arch check.
         assert!(qwen4_vmm_refusal("gfx1100", true).is_some_and(|reason| {
-            reason.contains("gfx1151") && reason.contains("gfx1201") && reason.contains("gfx1100")
+            cfg!(windows)
+                || reason.contains("gfx1151")
+                    && reason.contains("gfx1201")
+                    && reason.contains("gfx1100")
         }));
         assert!(qwen4_vmm_refusal("gfx1200", true).is_some());
         for arch in ["gfx1151", "gfx1201"] {

@@ -1246,9 +1246,10 @@ mod tests {
     fn policy_parses_the_documented_values() {
         assert_eq!(HotsetPolicy::parse(None), Ok(HotsetPolicy::Default));
         assert_eq!(HotsetPolicy::parse(Some("0")), Ok(HotsetPolicy::Off));
+        let explicit = if cfg!(windows) { r"C:\tmp\hotset.json" } else { "/tmp/hotset.json" };
         assert_eq!(
-            HotsetPolicy::parse(Some("/tmp/hotset.json")),
-            Ok(HotsetPolicy::Explicit(PathBuf::from("/tmp/hotset.json")))
+            HotsetPolicy::parse(Some(explicit)),
+            Ok(HotsetPolicy::Explicit(PathBuf::from(explicit)))
         );
         // Empty, blank, relative and near-miss values are the only policy errors.
         for bad in [
