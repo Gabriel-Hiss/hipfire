@@ -738,6 +738,7 @@ mod tests {
     ///
     /// Reads the first `HIPFIRE_PROBE_ROWS` rows (default 100000) of PLE shard
     /// 0 of an HFQM model with embedded Q8F16 PLE rows.
+    #[cfg(unix)]
     #[test]
     #[ignore = "needs HIPFIRE_PROBE_MODEL: an HFQM with embedded Q8F16 PLE shards"]
     fn real_rows_match_the_emulation() {

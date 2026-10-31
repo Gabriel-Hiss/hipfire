@@ -54,7 +54,9 @@
 use hipfire_runtime::ple_hot_pack::{PackKind, PackOrder, PleHotPackHeader, PleTableFields};
 use hipfire_runtime::ple_hot_store::HotRowStore;
 use hipfire_runtime::ple_sidecar::PleRowsFile;
-use memmap2::{Mmap, UncheckedAdvice};
+#[cfg(unix)]
+use memmap2::UncheckedAdvice;
+use memmap2::Mmap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -254,10 +256,15 @@ impl Side {
     }
 
     fn drop_resident(&self) {
+        // `MADV_DONTNEED` exists only on unix; elsewhere the pages stay mapped.
+        #[cfg(unix)]
         // SAFETY: MADV_DONTNEED on a read-only shared file mapping only unmaps
         // its pages (they fault back in from the page cache); no slice of the
         // map is alive between chunks.
-        unsafe { self.map.unchecked_advise(UncheckedAdvice::DontNeed) }.ok();
+        unsafe {
+            self.map.unchecked_advise(UncheckedAdvice::DontNeed)
+        }
+        .ok();
     }
 
     fn order_name(&self) -> &'static str {

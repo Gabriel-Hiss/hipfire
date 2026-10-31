@@ -5015,6 +5015,7 @@ mod tests {
     }
 
     /// Rows of a Q4LM hot pack decode identically to the row-store path.
+    #[cfg(unix)]
     #[test]
     fn q4lm_hot_pack_rows_decode_like_the_row_store() {
         let source = q4_source();
@@ -5067,6 +5068,8 @@ mod tests {
     /// returns the same decoded rows as a row-ordered table of the same rows
     /// read through shard descriptors; it serves at once and never touches the
     /// source path.
+    // The rank-ordered PLE hot store is Linux-only (pread/fadvise/mincore).
+    #[cfg(unix)]
     #[test]
     fn rank_ordered_table_store_decodes_like_row_ordered_descriptors() {
         use crate::ple_hot_pack::table_support::write_test_table;
@@ -5161,6 +5164,7 @@ mod tests {
 
     /// The positional fallback of a table store reads whole rows at their pack
     /// offsets and refuses anything else.
+    #[cfg(unix)]
     #[test]
     fn table_row_source_reads_rows_from_the_pack() {
         use crate::ple_hot_pack::table_support::write_test_table;
@@ -5215,6 +5219,7 @@ mod tests {
 
     /// Every fetch marks the row store's shared activity busy, with or without
     /// a hot store, and the hot store pauses on that same activity.
+    #[cfg(unix)]
     #[test]
     fn fetches_mark_the_shared_activity_busy() {
         let source = q8_source();
@@ -5503,10 +5508,12 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
     use crate::ple_hot_store::test_support::PackFixture;
 
     /// A model file holding `source`'s shards, its hot-row pack of `kept` of
     /// the 256 buckets of a pseudo-random ranking, and the verified store.
+    #[cfg(unix)]
     fn hot_pack(source: &MemoryRowSource, kept: usize, group: usize, seed: u64) -> PackFixture {
         PackFixture::new(&source.shards, HOT_ROWS_PER_SHARD, kept, group, seed)
     }
@@ -5549,6 +5556,7 @@ mod tests {
     /// sets (partially hot pages included) and with an unverified pack; hot
     /// pages are counted separately from hits/misses, which keep their
     /// meaning for the remaining pages.
+    #[cfg(unix)]
     #[test]
     fn hot_store_output_is_byte_identical_with_partial_pages() {
         let source = q8_source();
@@ -5620,6 +5628,7 @@ mod tests {
 
     /// With every bucket in the pack nothing is read from the source, for a
     /// large fetch, a single row, and a single run of consecutive pack rows.
+    #[cfg(unix)]
     #[test]
     fn an_all_hot_request_reads_only_the_pack() {
         let source = q8_source();
@@ -5643,6 +5652,7 @@ mod tests {
 
     /// Concurrent requests through one row store with a pack attached all
     /// return the source's bytes.
+    #[cfg(unix)]
     #[test]
     fn concurrent_requests_with_a_pack_are_byte_identical() {
         let source = q8_source();
@@ -5667,6 +5677,7 @@ mod tests {
 
     /// A store whose geometry is not the table's is refused, as is a second
     /// store.
+    #[cfg(unix)]
     #[test]
     fn attach_hot_store_validates_geometry() {
         let source = q8_source();
@@ -6137,6 +6148,7 @@ mod tests {
     /// With `kept` of the 256 pack buckets, the enabled fetch of `ids` returns
     /// the table's bytes and the blocking readers' counters for every answer
     /// of the cache, for source pages and pack runs alike.
+    #[cfg(unix)]
     fn assert_hot_inline_matches_blocking(kept: usize, ids: &[u64], small: bool) {
         let want = expected_rows(ids);
         let base_source = q8_source();
@@ -6224,6 +6236,7 @@ mod tests {
 
     /// Every row hot: the plan is pack runs only (at least 12 of them, tried
     /// inline) or more than 64 of them.
+    #[cfg(unix)]
     #[test]
     fn inline_fetch_hot_runs_are_byte_identical() {
         let ids = mixed_ids();
@@ -6233,6 +6246,7 @@ mod tests {
 
     /// Half the rows hot: pages split between source groups and pack runs, so
     /// a small plan mixes served and blocking reads of both kinds.
+    #[cfg(unix)]
     #[test]
     fn inline_fetch_mixes_source_pages_pack_runs_and_fallbacks() {
         let ids = mixed_ids();

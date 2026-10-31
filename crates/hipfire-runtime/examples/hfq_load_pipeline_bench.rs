@@ -409,11 +409,19 @@ fn cap_jobs(mut jobs: Vec<ReadJob>, max_bytes: Option<usize>) -> Vec<ReadJob> {
     jobs
 }
 
-#[cfg(unix)]
+/// Positioned read; lanes share one `File`, so no shared cursor may be used
+/// (`pread` on unix, `seek_read` on Windows).
+#[cfg(any(unix, windows))]
 fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
     while !buffer.is_empty() {
+        #[cfg(unix)]
         let read = file.read_at(buffer, offset)?;
+        #[cfg(windows)]
+        let read = file.seek_read(buffer, offset)?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -426,7 +434,7 @@ fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Res
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = file.try_clone()?;

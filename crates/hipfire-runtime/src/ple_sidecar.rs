@@ -1666,6 +1666,8 @@ mod tests {
         assert_eq!(buf, q4[2]);
     }
 
+    // The rank-ordered PLE hot store and PLE derive are Linux-only.
+    #[cfg(unix)]
     #[test]
     fn rank_ordered_tables_have_no_descriptors_and_memoize_their_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -1731,10 +1733,11 @@ mod tests {
         let other = dir.path().join("other");
         std::fs::write(&other, vec![0u8; file.file_bytes() as usize]).unwrap();
         std::fs::rename(&other, &path).unwrap();
-        assert!(matches!(
-            descriptors[1].read_exact(&mut buf),
-            Err(SourceError::IdentityChanged { .. })
-        ));
+        let replaced = descriptors[1].read_exact(&mut buf);
+        assert!(
+            matches!(replaced, Err(SourceError::IdentityChanged { .. })),
+            "{replaced:?}"
+        );
     }
 
     // -- attach + resolution -------------------------------------------------
@@ -2553,6 +2556,7 @@ mod tests {
         assert!(err.contains("not a PLE model"), "{err}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_derives_missing_q4_on_both_base_kinds() {
         // Monolithic: derived from the embedded rows.
