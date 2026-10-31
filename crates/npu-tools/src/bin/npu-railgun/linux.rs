@@ -1359,7 +1359,7 @@ fn run(cfg: &Cfg, d: &ArrayDesign, lean_bytes: Option<&[u8]>) -> Result<bool, St
     Ok(pass)
 }
 
-fn main() {
+pub(crate) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = match parse(&args) {
         Ok(Some(c)) => c,

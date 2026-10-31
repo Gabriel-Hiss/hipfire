@@ -31,7 +31,7 @@ pub mod copy;
 pub mod index_bind;
 pub mod kernel;
 pub mod mq6;
-#[cfg(feature = "npu")]
+#[cfg(all(feature = "npu", target_os = "linux"))]
 pub mod npu;
 pub mod plan;
 pub mod shadow;

@@ -45,6 +45,7 @@
 //! * [`Bo`] memory is shared with the device. `as_slice`/`as_mut_slice`
 //!   require the caller to hold no other live slice of the same BO
 //!   (submissions pin BOs but never create slices through the pins).
+#![cfg(target_os = "linux")]
 
 use std::os::unix::io::RawFd;
 use std::path::Path;

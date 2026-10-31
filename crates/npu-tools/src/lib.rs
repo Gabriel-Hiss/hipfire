@@ -4,8 +4,11 @@
 //! Native diagnostic, measurement and metadata tools for our XDNA2 path.
 pub mod aie_status;
 pub mod coop_gpu;
+#[cfg(target_os = "linux")]
 pub mod gpu_bw;
+#[cfg(target_os = "linux")]
 pub mod m4;
+#[cfg(target_os = "linux")]
 pub mod soc_metrics;
 pub mod tblgen;
 pub mod txn_dump;

@@ -2009,7 +2009,7 @@ fn run_ief15_probe(args: &[String]) -> bool {
     completed && bad.is_empty()
 }
 
-fn main() {
+pub(crate) fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--ief15-probe") {
         let ok_all = run_ief15_probe(&args);

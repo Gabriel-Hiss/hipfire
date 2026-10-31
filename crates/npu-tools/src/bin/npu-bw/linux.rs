@@ -698,7 +698,7 @@ fn parse_concurrency(args: &[String]) -> Vec<ProbeConfig> {
     configs
 }
 
-fn main() {
+pub(crate) fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help") {
         println!("usage: npu-bw --cols C --read R --write W --bytes N[K|M|G]\n       npu-bw --sweep|--sweep-axi\n       npu-bw --active-channels N --queued-tasks Q --bd-bytes N[K|M] --direction read|write|mixed\n       npu-bw --sweep-concurrency [--active-channels N] [--queued-tasks Q] [--bd-bytes N[K|M]] [--direction read|write|mixed]\noptions: --memory native|vmm-host|vmm-host-uncached --burst 0..3 --axcache 0..15 --axqos 0..15 --allow-hazardous-axi --iters I --timeout-ms T\nMemory selects both read and write BOs. Read traffic is timing-only (no returned data); writes are pattern-checked first and last (write_first_ok / write_final_ok).");

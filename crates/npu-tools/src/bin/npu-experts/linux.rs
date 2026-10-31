@@ -502,7 +502,7 @@ fn verify_round(
     bad
 }
 
-fn main() {
+pub(crate) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = match parse(&args) {
         Ok(Some(c)) => c,

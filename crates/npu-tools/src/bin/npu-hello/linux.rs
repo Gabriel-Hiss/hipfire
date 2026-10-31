@@ -188,7 +188,7 @@ fn run(repeat: usize) -> Result<bool, String> {
     Ok(all_ok)
 }
 
-fn main() {
+pub(crate) fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("dump") => {

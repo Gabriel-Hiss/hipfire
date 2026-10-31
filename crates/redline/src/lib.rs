@@ -36,6 +36,7 @@
 //! | hipStreamSynchronize      | Sync::wait_fence()            | WAIT_CS               |
 //! | hipDeviceSynchronize      | Sync::drain()                 | WAIT_CS (all)         |
 //! | hipMemGetInfo             | Device::vram_info()           | DRM_AMDGPU_INFO       |
+#![cfg(target_os = "linux")]
 
 pub mod device;
 pub mod dispatch;

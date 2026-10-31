@@ -198,6 +198,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Res<TempDir> {
+        #[cfg(unix)]
         use std::os::unix::fs::DirBuilderExt;
         let base = std::env::temp_dir();
         let nanos = std::time::SystemTime::now()
@@ -209,7 +210,10 @@ impl TempDir {
                 std::process::id(),
                 nanos.wrapping_add(attempt)
             ));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(&path) {
                 Ok(()) => return Ok(TempDir(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("{}: {e}", path.display())),

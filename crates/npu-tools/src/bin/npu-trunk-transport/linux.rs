@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Kaden Schutt
 //! Production-size two-bank transport gate. No HIP VMM export, no SYNC_BO.
-#[path = "npu-trunk-transport/gpu.rs"]
+#[path = "gpu.rs"]
 mod gpu;
 use npu_tools::coop_gpu;
 use peacemaker_npu::kernels::{gemm_g80, gemm_g80_n512, w8a8_epi::bf16_direct};
@@ -857,7 +857,7 @@ fn usage(why: &str) -> ! {
     eprintln!("FAIL: stage=arguments round=none: {why}\n{USAGE}");
     std::process::exit(1)
 }
-fn main() {
+pub(crate) fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let mut backend = gpu::Backend::default();
     let (mut pci, mut shapes, mut rounds, mut coexist, mut reps, mut corun) = (
