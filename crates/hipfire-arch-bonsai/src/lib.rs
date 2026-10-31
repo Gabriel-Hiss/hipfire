@@ -11,7 +11,9 @@
 //! equal to llama.cpp's PTQ1_0 decoder in `lean/Ptq1`.
 
 pub mod config;
+pub mod weights;
 
 pub use config::BonsaiConfig;
+pub use weights::BonsaiWeights;
 
 pub const ARCH_ID: u32 = hipfire_runtime::arch_mapping::PRISM_BONSAI_ARCH_ID;
