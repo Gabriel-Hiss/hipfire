@@ -12,6 +12,7 @@
 
 pub mod config;
 pub mod forward;
+pub mod prefill;
 pub mod state;
 pub mod weights;
 
