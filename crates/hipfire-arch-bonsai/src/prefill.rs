@@ -111,3 +111,339 @@ impl PrefillScratch {
         }
     }
 }
+
+/// Fold `tokens` into the caches after the `state.n_tokens` already there and
+/// leave the logits of the last one in `state.s.logits`.
+pub fn prefill(
+    gpu: &mut Gpu,
+    cfg: &BonsaiConfig,
+    w: &BonsaiWeights,
+    st: &mut BonsaiState,
+    ps: &PrefillScratch,
+    tokens: &[u32],
+) -> HipResult<()> {
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let end = st.n_tokens + tokens.len();
+    if end > st.max_seq {
+        return Err(hip_bridge::HipError::new(
+            0,
+            &format!(
+                "bonsai: prompt ends at position {end}, past the KV capacity {}",
+                st.max_seq
+            ),
+        ));
+    }
+    if gpu.active_stream.is_none() {
+        gpu.active_stream = Some(gpu.hip.stream_create()?);
+    }
+    let mut pos = st.n_tokens;
+    for chunk in tokens.chunks(PREFILL_CHUNK) {
+        prefill_chunk(gpu, cfg, w, st, ps, chunk, pos)?;
+        pos += chunk.len();
+    }
+    // The head runs on the last token only, through the decode GEMV.
+    let last = (tokens.len() - 1) % PREFILL_CHUNK;
+    let x_last = ps.x.sub_offset(last * cfg.dim, cfg.dim);
+    st.sync.begin(gpu)?;
+    gpu.ptq1_gemv(
+        &[Ptq1Seg {
+            w: &w.output,
+            y: &st.s.logits,
+            rows: cfg.vocab_size,
+        }],
+        &st.s.act_dim,
+        cfg.dim,
+        false,
+        &Ptq1Chain {
+            prep: Some(Ptq1PrepStage {
+                x: &x_last,
+                op: Ptq1Prep::RmsNorm {
+                    weight: &w.output_norm,
+                },
+                signs: &w.signs_dim,
+                vout: None,
+                eps: cfg.norm_eps,
+            }),
+            sync: Some(&st.sync),
+            ..Default::default()
+        },
+    )?;
+    st.n_tokens = end;
+    Ok(())
+}
+
+fn prefill_chunk(
+    gpu: &mut Gpu,
+    cfg: &BonsaiConfig,
+    w: &BonsaiWeights,
+    st: &BonsaiState,
+    ps: &PrefillScratch,
+    tokens: &[u32],
+    pos0: usize,
+) -> HipResult<()> {
+    let t = tokens.len();
+    let eps = cfg.norm_eps;
+    let dim = cfg.dim;
+    let inner = cfg.gdn_inner();
+    let kw = cfg.gdn_key_width();
+    let channels = 2 * kw + inner;
+    let nv = cfg.gdn_v_heads;
+    let attn_inner = cfg.n_heads * cfg.head_dim;
+    let kv_rows = cfg.n_kv_heads * cfg.head_dim;
+    let ids: Vec<u8> = tokens
+        .iter()
+        .flat_map(|&v| (v as i32).to_le_bytes())
+        .collect();
+    let positions: Vec<u8> = (pos0..pos0 + t)
+        .flat_map(|p| (p as i32).to_le_bytes())
+        .collect();
+    gpu.hip.memcpy_htod(&ps.tokens.buf, &ids)?;
+    gpu.hip.memcpy_htod(&ps.positions.buf, &positions)?;
+    gpu.ptq1_embed_batch(&w.token_embd, &ps.tokens, &w.signs_dim, &ps.x, dim, t)?;
+
+    let (mut i_attn, mut i_gdn) = (0usize, 0usize);
+    for layer in &w.layers {
+        let norm = Ptq1Prep::RmsNorm {
+            weight: &layer.attn_norm,
+        };
+        match &layer.mixer {
+            Mixer::Gdn(g) => {
+                gpu.ptq1_prep_f16(
+                    &ps.x,
+                    Some(norm),
+                    &w.signs_dim,
+                    Some(&ps.xn),
+                    &ps.act,
+                    dim,
+                    t,
+                    eps,
+                )?;
+                gpu.ptq1_gemm(
+                    &[
+                        Ptq1Seg {
+                            w: &g.wqkv,
+                            y: &ps.qkv,
+                            rows: channels,
+                        },
+                        Ptq1Seg {
+                            w: &g.wz,
+                            y: &ps.z,
+                            rows: inner,
+                        },
+                    ],
+                    &ps.act,
+                    dim,
+                    t,
+                    false,
+                )?;
+                gpu.ptq1_bf16_rows_batch(
+                    &g.w_ab,
+                    &ps.xn,
+                    &ps.ab,
+                    2 * nv,
+                    dim,
+                    t,
+                    2 * nv,
+                    Some((&g.dt_bias, &g.ssm_a, nv)),
+                )?;
+                gpu.bonsai_gdn_conv_batch(
+                    &ps.qkv,
+                    &g.conv,
+                    &st.conv_state[i_gdn],
+                    &ps.conv,
+                    channels,
+                    t,
+                )?;
+                gpu.bonsai_gdn_qknorm_batch(
+                    &ps.conv,
+                    &ps.q,
+                    &ps.k,
+                    &ps.kq,
+                    cfg.gdn_k_heads,
+                    channels,
+                    t,
+                    eps,
+                )?;
+                gpu.bonsai_gdn_scan_batch(
+                    &ps.q,
+                    &ps.k,
+                    &ps.conv,
+                    channels,
+                    2 * kw,
+                    &ps.ab,
+                    2 * nv,
+                    &ps.kq,
+                    &st.gdn_state[i_gdn],
+                    &ps.mixer_out,
+                    nv,
+                    cfg.gdn_k_heads,
+                    t,
+                )?;
+                gpu.ptq1_prep_f16(
+                    &ps.mixer_out,
+                    Some(Ptq1Prep::GatedHeadNorm {
+                        z: &ps.z,
+                        weight: &g.norm,
+                    }),
+                    &w.signs_inner,
+                    None,
+                    &ps.act,
+                    inner,
+                    t,
+                    eps,
+                )?;
+                gpu.ptq1_gemm(
+                    &[Ptq1Seg {
+                        w: &g.wo,
+                        y: &ps.x,
+                        rows: dim,
+                    }],
+                    &ps.act,
+                    inner,
+                    t,
+                    true,
+                )?;
+                i_gdn += 1;
+            }
+            Mixer::Attn(a) => {
+                gpu.ptq1_prep_f16(&ps.x, Some(norm), &w.signs_dim, None, &ps.act, dim, t, eps)?;
+                gpu.ptq1_gemm(
+                    &[
+                        Ptq1Seg {
+                            w: &a.wq,
+                            y: &ps.qfull,
+                            rows: 2 * attn_inner,
+                        },
+                        Ptq1Seg {
+                            w: &a.wk,
+                            y: &ps.ak,
+                            rows: kv_rows,
+                        },
+                        Ptq1Seg {
+                            w: &a.wv,
+                            y: &ps.av,
+                            rows: kv_rows,
+                        },
+                    ],
+                    &ps.act,
+                    dim,
+                    t,
+                    false,
+                )?;
+                gpu.bonsai_attn_qk_batch(
+                    &ps.qfull,
+                    &ps.aq,
+                    &ps.gate,
+                    &ps.ak,
+                    &a.q_norm,
+                    &a.k_norm,
+                    pos0,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.n_rot,
+                    cfg.rope_base,
+                    eps,
+                    t,
+                )?;
+                gpu.kv_cache_write_q8_0_batched(
+                    &st.k_cache[i_attn],
+                    &ps.ak,
+                    &ps.positions,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    t,
+                )?;
+                gpu.kv_cache_write_q8_0_batched(
+                    &st.v_cache[i_attn],
+                    &ps.av,
+                    &ps.positions,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    t,
+                )?;
+                for r0 in (0..t).step_by(ATTN_SLICE) {
+                    let n = ATTN_SLICE.min(t - r0);
+                    gpu.attention_q8_0_flash_prefill_wmma(
+                        &ps.aq.sub_offset(r0 * attn_inner, n * attn_inner),
+                        &st.k_cache[i_attn],
+                        &st.v_cache[i_attn],
+                        &ps.mixer_out.sub_offset(r0 * attn_inner, n * attn_inner),
+                        &ps.positions.sub_offset(r0, n),
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        pos0 + r0 + n,
+                        n,
+                    )?;
+                }
+                gpu.ptq1_prep_f16(
+                    &ps.mixer_out,
+                    Some(Ptq1Prep::SigmoidGate { gate: &ps.gate }),
+                    &w.signs_inner,
+                    None,
+                    &ps.act,
+                    attn_inner,
+                    t,
+                    eps,
+                )?;
+                gpu.ptq1_gemm(
+                    &[Ptq1Seg {
+                        w: &a.wo,
+                        y: &ps.x,
+                        rows: dim,
+                    }],
+                    &ps.act,
+                    attn_inner,
+                    t,
+                    true,
+                )?;
+                i_attn += 1;
+            }
+        }
+        gpu.ptq1_prep_f16(
+            &ps.x,
+            Some(Ptq1Prep::RmsNorm {
+                weight: &layer.post_norm,
+            }),
+            &w.signs_dim,
+            None,
+            &ps.act,
+            dim,
+            t,
+            eps,
+        )?;
+        gpu.ptq1_gemm_swiglu(
+            &layer.w_gate,
+            &layer.w_up,
+            cfg.ffn_dim,
+            &ps.act,
+            dim,
+            t,
+            &ps.h,
+        )?;
+        gpu.ptq1_prep_f16(
+            &ps.h,
+            None,
+            &w.signs_ffn,
+            None,
+            &ps.act,
+            cfg.ffn_dim,
+            t,
+            eps,
+        )?;
+        gpu.ptq1_gemm(
+            &[Ptq1Seg {
+                w: &layer.w_down,
+                y: &ps.x,
+                rows: dim,
+            }],
+            &ps.act,
+            cfg.ffn_dim,
+            t,
+            true,
+        )?;
+    }
+    Ok(())
+}
