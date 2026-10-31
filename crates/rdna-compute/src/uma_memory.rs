@@ -149,16 +149,32 @@ pub fn kho_scratch_warning(bytes: u64) -> Option<String> {
 }
 
 /// Live host RAM available to unmovable allocations, without TTM pool credit.
+/// Linux reads `/proc/meminfo` (+ zoneinfo CMA); Windows reads
+/// `GlobalMemoryStatusEx` `ullAvailPhys` (no TTM/CMA there).
 pub fn mem_available_bytes() -> Option<u64> {
-    meminfo_available_bytes(
-        &std::fs::read_to_string("/proc/meminfo").ok()?,
-        read_zoneinfo().as_deref(),
-    )
+    #[cfg(target_os = "linux")]
+    {
+        meminfo_available_bytes(
+            &std::fs::read_to_string("/proc/meminfo").ok()?,
+            read_zoneinfo().as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        hipfire_config::host_memory().map(|memory| memory.available_physical_bytes)
+    }
 }
 
-/// Total host RAM from `/proc/meminfo`, in bytes.
+/// Total host RAM (`/proc/meminfo` `MemTotal`; Windows `ullTotalPhys`), in bytes.
 pub fn host_total_bytes() -> Option<u64> {
-    meminfo_field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemTotal")
+    #[cfg(target_os = "linux")]
+    {
+        meminfo_field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemTotal")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        hipfire_config::host_memory().map(|memory| memory.total_physical_bytes)
+    }
 }
 
 /// A sysfs integer.

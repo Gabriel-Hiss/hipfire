@@ -1294,8 +1294,11 @@ impl FeatureFlags {
             attn_qresident_v2: parse_bool("HIPFIRE_ATTN_QRESIDENT_V2").unwrap_or(arch == "gfx1201"),
             verify_attn: parse_bool("HIPFIRE_VERIFY_ATTN")
                 .unwrap_or(matches!(arch, "gfx1201" | "gfx1100" | "gfx1151")),
+            // The split route admits VMM KV only, and Windows always resolves
+            // legacy KV (`vmm_kv_platform_refusal`): on by default there it
+            // would refuse every dense H24/KV4/D256 gfx1100 load.
             gfx1100_fa2_split_verify: parse_bool("HIPFIRE_GFX1100_FA2_SPLIT_VERIFY")
-                .unwrap_or(arch == "gfx1100"),
+                .unwrap_or(arch == "gfx1100" && !windows),
             gfx1100_wmma_verify_attn: parse_bool("HIPFIRE_GFX1100_WMMA_VERIFY_ATTN")
                 .unwrap_or(arch == "gfx1100"),
             gfx12_fa_prep_fused: parse_bool("HIPFIRE_GFX12_FA_PREP_FUSED")
@@ -3553,17 +3556,26 @@ mod tests {
 
     #[test]
     fn gfx1100_split_verify_defaults_only_on_exact_arch_and_keeps_two_opt_outs() {
+        // Host-explicit: Windows forces legacy KV, so the VMM-only route
+        // defaults off there.
+        let linux = |arch: &str, process: &ProcessConfig| {
+            FeatureFlags::from_lookup_on_host(arch, false, |name| {
+                process.legacy_value(name).ok_or(())
+            })
+        };
         let resolved = resolve([]).unwrap();
         let process = ProcessConfig::from_resolved(&resolved).unwrap();
-        let gfx1100 = FeatureFlags::from_process_config("gfx1100", &process);
+        let gfx1100 = linux("gfx1100", &process);
         assert!(gfx1100.verify_attn);
         assert!(gfx1100.gfx1100_fa2_split_verify);
         for arch in ["gfx1101", "gfx1151", "gfx1200", "gfx1201", "gfx942"] {
-            assert!(
-                !FeatureFlags::from_process_config(arch, &process).gfx1100_fa2_split_verify,
-                "arch={arch}"
-            );
+            assert!(!linux(arch, &process).gfx1100_fa2_split_verify, "arch={arch}");
         }
+        let windows = FeatureFlags::from_lookup_on_host("gfx1100", true, |name| {
+            process.legacy_value(name).ok_or(())
+        });
+        assert!(windows.verify_attn);
+        assert!(!windows.gfx1100_fa2_split_verify);
 
         // The parent switch stays independent: dispatch requires both.
         let mut parent_off = ConfigLayer::default();
@@ -3575,10 +3587,7 @@ mod tests {
             layer: parent_off,
         }])
         .unwrap();
-        let flags = FeatureFlags::from_process_config(
-            "gfx1100",
-            &ProcessConfig::from_resolved(&resolved).unwrap(),
-        );
+        let flags = linux("gfx1100", &ProcessConfig::from_resolved(&resolved).unwrap());
         assert!(!flags.verify_attn);
         assert!(flags.gfx1100_fa2_split_verify);
 
@@ -3593,10 +3602,7 @@ mod tests {
             layer: split_off,
         }])
         .unwrap();
-        let flags = FeatureFlags::from_process_config(
-            "gfx1100",
-            &ProcessConfig::from_resolved(&resolved).unwrap(),
-        );
+        let flags = linux("gfx1100", &ProcessConfig::from_resolved(&resolved).unwrap());
         assert!(flags.verify_attn);
         assert!(!flags.gfx1100_fa2_split_verify);
     }

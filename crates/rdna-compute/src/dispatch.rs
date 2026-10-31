@@ -11250,6 +11250,9 @@ mod tests {
     /// requested bytes, the fresh range reads zero after the owner's zeroing
     /// memset (the `grow_context_arena` contract), and every earlier step's
     /// bytes survive each later growth.
+    // Windows maps the whole reservation at alloc (`alloc_vmm_tensor`), so
+    // stepwise growth is a Linux contract.
+    #[cfg(not(windows))]
     #[test]
     fn vmm_grow_steps_preserve_prior_bytes_and_zero_fresh() {
         use hip_bridge::DeviceBuffer;
