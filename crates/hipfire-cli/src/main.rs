@@ -2341,6 +2341,16 @@ fn rm_command(paths: &Paths, args: RmArgs) -> Result<()> {
     rm_with_registry(paths, &loaded.registry, args)
 }
 
+/// `\\?\C:\x` → `C:\x` (drive paths only; UNC and device paths unchanged).
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 /// Remove one model and its sidecars. A declared DFlash draft sidecar is
 /// shared: several registry entries can name the same `dflash.file` (e.g.
 /// `qwen3.8:27b`, `qwen3.8:27b-mq4-pro`, and `qwen3.8:27b-mq4-xt` all declare
@@ -2643,6 +2653,12 @@ fn rm_with_sidecar_pins(
         }
         targets.remove(&kept);
     }
+    // `fs::canonicalize` spells Windows paths `\\?\C:\…`, so one file can sit
+    // in the set twice (canonical and models-dir joined): the second removal
+    // would fail with NotFound. Only the verbatim prefix is dropped; links are
+    // not resolved, so a link is still removed as itself.
+    #[cfg(windows)]
+    let targets: BTreeSet<PathBuf> = targets.into_iter().map(strip_verbatim_prefix).collect();
     if !args.yes {
         eprint!("Remove {} file(s)? [y/N] ", targets.len());
         std::io::stderr().flush()?;
@@ -9362,9 +9378,19 @@ fn diag_command(paths: &Paths, output: OutputArgs) -> Result<()> {
         engine.ping().ok()?;
         engine.request(&serde_json::json!({ "type": "diag" })).ok()
     });
+    // KFD topology only exists on Linux; elsewhere the arch HIP reported is
+    // the only GPU identity there is.
     let gpu = gpu_arches
         .first()
         .map(|arch| serde_json::json!({ "arch": arch }))
+        .or_else(|| {
+            live_gpu
+                .as_ref()
+                .and_then(|live| live.get("arch"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|_| !cfg!(target_os = "linux"))
+                .map(|arch| serde_json::json!({ "arch": arch }))
+        })
         .unwrap_or_else(
             || serde_json::json!({ "error": "no gfx target detected in KFD topology" }),
         );
@@ -9419,23 +9445,27 @@ fn diag_command(paths: &Paths, output: OutputArgs) -> Result<()> {
             report["registry"].as_str().unwrap_or("unknown")
         );
         println!("platform:      {platform}");
-        println!(
-            "amdgpu:       {}",
-            if amdgpu_loaded {
-                "loaded"
-            } else {
-                "not loaded"
-            }
-        );
-        println!("/dev/kfd:      {}", if kfd { "present" } else { "missing" });
-        println!(
-            "GPU targets:   {}",
-            if gpu_arches.is_empty() {
-                "none".into()
-            } else {
-                gpu_arches.join(", ")
-            }
-        );
+        // amdgpu module, /dev/kfd and KFD topology are Linux kernel facts;
+        // other platforms report the GPU through HIP below.
+        if cfg!(target_os = "linux") {
+            println!(
+                "amdgpu:       {}",
+                if amdgpu_loaded {
+                    "loaded"
+                } else {
+                    "not loaded"
+                }
+            );
+            println!("/dev/kfd:      {}", if kfd { "present" } else { "missing" });
+            println!(
+                "GPU targets:   {}",
+                if gpu_arches.is_empty() {
+                    "none".into()
+                } else {
+                    gpu_arches.join(", ")
+                }
+            );
+        }
         println!("local models:  {}", models.len());
         println!(
             "ROCm root:     {}",
@@ -21690,10 +21720,19 @@ effort = "high"
         )
     }
 
+    /// Unix compares device and inode. Elsewhere the file index is unstable
+    /// in std, so equal bytes stand in for "same file".
     fn same_inode(a: &Path, b: &Path) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        let (a, b) = (fs::metadata(a).unwrap(), fs::metadata(b).unwrap());
-        a.dev() == b.dev() && a.ino() == b.ino()
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (a, b) = (fs::metadata(a).unwrap(), fs::metadata(b).unwrap());
+            a.dev() == b.dev() && a.ino() == b.ino()
+        }
+        #[cfg(not(unix))]
+        {
+            fs::read(a).unwrap() == fs::read(b).unwrap()
+        }
     }
 
     fn loader_path(
@@ -21853,10 +21892,13 @@ effort = "high"
         assert!(leftovers.is_empty(), "{leftovers:?}");
 
         // A dangling symlink under that name is replaced.
-        fs::remove_file(&alias).unwrap();
-        std::os::unix::fs::symlink(paths.models.join("gone"), &alias).unwrap();
-        pull_shared(&paths, "flash-a", ple::PleSelection::Q8).unwrap();
-        assert!(same_inode(&alias, &canonical));
+        #[cfg(unix)]
+        {
+            fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(paths.models.join("gone"), &alias).unwrap();
+            pull_shared(&paths, "flash-a", ple::PleSelection::Q8).unwrap();
+            assert!(same_inode(&alias, &canonical));
+        }
         fs::remove_dir_all(&paths.root).unwrap();
     }
 
@@ -22937,11 +22979,11 @@ effort = "high"
         let record = cached_record(&paths, &canonical).expect("record written");
         let metadata = fs::metadata(&canonical).unwrap();
         {
-            use std::os::unix::fs::MetadataExt;
-            assert_eq!(record["dev"], metadata.dev());
-            assert_eq!(record["ino"], metadata.ino());
-            assert_eq!(record["mtime_sec"], metadata.mtime());
-            assert_eq!(record["mtime_nsec"], metadata.mtime_nsec());
+            let key = verified_cache::StatKey::of(&metadata);
+            assert_eq!(record["dev"], key.dev);
+            assert_eq!(record["ino"], key.ino);
+            assert_eq!(record["mtime_sec"], key.mtime_sec);
+            assert_eq!(record["mtime_nsec"], key.mtime_nsec);
         }
         assert_eq!(record["size"], size);
         assert_eq!(record["sha256"], sha);
@@ -22987,27 +23029,26 @@ effort = "high"
             longer_size
         );
 
-        // Inode alone changes (same bytes, size and mtime): re-hash.
-        let replacement = paths.models.join("replacement");
-        fs::write(&replacement, longer).unwrap();
-        set_mtime(
-            &replacement,
-            fs::metadata(&canonical).unwrap().modified().unwrap(),
-        );
-        let old_inode = {
+        // Inode alone changes (same bytes, size and mtime): re-hash. Only
+        // unix records an inode; elsewhere `StatKey` pins it to 0.
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::MetadataExt;
-            fs::metadata(&canonical).unwrap().ino()
-        };
-        fs::rename(&replacement, &canonical).unwrap();
-        let new_inode = {
-            use std::os::unix::fs::MetadataExt;
-            fs::metadata(&canonical).unwrap().ino()
-        };
-        assert_ne!(old_inode, new_inode);
-        resolve(&longer_sha, longer_size).unwrap();
-        assert_eq!(hash_invocations(), 4, "a changed inode re-hashes");
-        resolve(&longer_sha, longer_size).unwrap();
-        assert_eq!(hash_invocations(), 4);
+            let replacement = paths.models.join("replacement");
+            fs::write(&replacement, longer).unwrap();
+            set_mtime(
+                &replacement,
+                fs::metadata(&canonical).unwrap().modified().unwrap(),
+            );
+            let old_inode = fs::metadata(&canonical).unwrap().ino();
+            fs::rename(&replacement, &canonical).unwrap();
+            let new_inode = fs::metadata(&canonical).unwrap().ino();
+            assert_ne!(old_inode, new_inode);
+            resolve(&longer_sha, longer_size).unwrap();
+            assert_eq!(hash_invocations(), 4, "a changed inode re-hashes");
+            resolve(&longer_sha, longer_size).unwrap();
+            assert_eq!(hash_invocations(), 4);
+        }
         fs::remove_dir_all(&paths.root).unwrap();
     }
 
@@ -23903,7 +23944,12 @@ effort = "high"
 
         fs::write(&installed, RETIRED_RTN_BYTES).unwrap();
         let link = paths.root.join("link.mq4");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&installed, &link).unwrap();
+        // Windows symlinks need a privilege; a hard link keeps a second
+        // spelling of the installed file without it.
+        #[cfg(not(unix))]
+        fs::hard_link(&installed, &link).unwrap();
         let card = model_card(&paths, &registry, pin.tag);
         assert_eq!(card.retired().map(|retired| retired.tag), Some(pin.tag));
         let entry = card.entry().unwrap();
