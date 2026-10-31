@@ -21,9 +21,9 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 /// Tokens per prefill pass. The GEMM tile is 256 tokens wide; 1024 gives the
 /// 5120-row projections 320 workgroups, enough to fill the GPU.
 pub const PREFILL_CHUNK: usize = 1024;
-/// Query rows per prefill attention launch: the gfx11 FA2 route takes batches
-/// of at most 512 rows or whole multiples of 512.
-const ATTN_SLICE: usize = 512;
+/// Key splits the attention partials are sized for (see
+/// `rdna_compute::ptq1_prefill::bonsai_fa_part_len`).
+const ATTN_SPLITS: usize = 2;
 
 /// Activations of one prefill chunk, `[PREFILL_CHUNK][width]` each.
 pub struct PrefillScratch {
@@ -41,7 +41,10 @@ pub struct PrefillScratch {
     kq: GpuTensor,
     mixer_out: GpuTensor,
     qfull: GpuTensor,
-    aq: GpuTensor,
+    /// Attention Q in f16, pre-scaled for `Gpu::bonsai_fa_prefill`.
+    q16: GpuTensor,
+    /// Per-split attention partials.
+    attn_part: GpuTensor,
     gate: GpuTensor,
     ak: GpuTensor,
     av: GpuTensor,
@@ -53,6 +56,15 @@ pub struct PrefillScratch {
 
 impl PrefillScratch {
     pub fn new(gpu: &mut Gpu, cfg: &BonsaiConfig) -> HipResult<Self> {
+        if (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim) != (24, 4, 256) {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "bonsai prefill attention needs 24 query heads, 4 KV heads and head dim 256, got {}/{}/{}",
+                    cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+                ),
+            ));
+        }
         let t = PREFILL_CHUNK;
         let inner = cfg.gdn_inner();
         let channels = 2 * cfg.gdn_key_width() + inner;
@@ -75,7 +87,18 @@ impl PrefillScratch {
             kq: f(gpu, cfg.gdn_k_heads)?,
             mixer_out: f(gpu, inner.max(attn_inner))?,
             qfull: f(gpu, 2 * attn_inner)?,
-            aq: f(gpu, attn_inner)?,
+            q16: {
+                let mut q16 = gpu.alloc_tensor(&[t * attn_inner], DType::F16)?;
+                q16.dtype = DType::F16;
+                q16
+            },
+            attn_part: gpu.alloc_tensor(
+                &[rdna_compute::ptq1_prefill::bonsai_fa_part_len(
+                    t,
+                    ATTN_SPLITS,
+                )],
+                DType::F32,
+            )?,
             gate: f(gpu, attn_inner)?,
             ak: f(gpu, kv)?,
             av: f(gpu, kv)?,
@@ -99,7 +122,8 @@ impl PrefillScratch {
             self.kq,
             self.mixer_out,
             self.qfull,
-            self.aq,
+            self.q16,
+            self.attn_part,
             self.gate,
             self.ak,
             self.av,
@@ -334,7 +358,7 @@ fn prefill_chunk(
                 )?;
                 gpu.bonsai_attn_qk_batch(
                     &ps.qfull,
-                    &ps.aq,
+                    &ps.q16,
                     &ps.gate,
                     &ps.ak,
                     &a.q_norm,
@@ -363,21 +387,15 @@ fn prefill_chunk(
                     cfg.head_dim,
                     t,
                 )?;
-                for r0 in (0..t).step_by(ATTN_SLICE) {
-                    let n = ATTN_SLICE.min(t - r0);
-                    gpu.attention_q8_0_flash_prefill_wmma(
-                        &ps.aq.sub_offset(r0 * attn_inner, n * attn_inner),
-                        &st.k_cache[i_attn],
-                        &st.v_cache[i_attn],
-                        &ps.mixer_out.sub_offset(r0 * attn_inner, n * attn_inner),
-                        &ps.positions.sub_offset(r0, n),
-                        cfg.n_heads,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                        pos0 + r0 + n,
-                        n,
-                    )?;
-                }
+                gpu.bonsai_fa_prefill(
+                    &ps.q16,
+                    &st.k_cache[i_attn],
+                    &st.v_cache[i_attn],
+                    &ps.mixer_out,
+                    &ps.attn_part,
+                    pos0,
+                    t,
+                )?;
                 gpu.ptq1_prep_f16(
                     &ps.mixer_out,
                     Some(Ptq1Prep::SigmoidGate { gate: &ps.gate }),

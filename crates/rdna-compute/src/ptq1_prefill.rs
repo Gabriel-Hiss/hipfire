@@ -395,12 +395,15 @@ impl Gpu {
         )
     }
 
-    /// [`Gpu::bonsai_attn_qk`] for `n_tokens` tokens at positions `pos0 ..`.
+    /// [`Gpu::bonsai_attn_qk`] for `n_tokens` tokens at positions `pos0 ..`,
+    /// with the Q heads written to `q16` (`[n_tokens][n_heads][256]`) in f16
+    /// and pre-scaled by `log2(e) / sqrt(256)`: [`Gpu::bonsai_fa_prefill`]'s
+    /// input.
     #[allow(clippy::too_many_arguments)]
     pub fn bonsai_attn_qk_batch(
         &mut self,
         qfull: &GpuTensor,
-        q: &GpuTensor,
+        q16: &GpuTensor,
         gate: &GpuTensor,
         k: &GpuTensor,
         q_norm: &GpuTensor,
@@ -420,9 +423,10 @@ impl Gpu {
         assert!(
             qfull.numel() >= n_tokens * n_heads * 512 && k.numel() >= n_tokens * n_kv_heads * 256
         );
+        assert!(q16.buf.size() >= n_tokens * n_heads * 256 * 2);
         let args = [
             Karg::P(qfull.buf.as_ptr()),
-            Karg::P(q.buf.as_ptr()),
+            Karg::P(q16.buf.as_ptr()),
             Karg::P(gate.buf.as_ptr()),
             Karg::P(k.buf.as_ptr()),
             Karg::P(q_norm.buf.as_ptr()),
@@ -433,6 +437,7 @@ impl Gpu {
             Karg::I(n_rot as i32),
             Karg::F(theta_base),
             Karg::F(eps),
+            Karg::F(std::f32::consts::LOG2_E / 16.0),
         ];
         self.ptq1_prefill_launch(
             "bonsai_attn_qk_batch",

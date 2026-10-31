@@ -768,13 +768,14 @@ extern "C" __global__ __launch_bounds__(128) void bonsai_gdn_scan_batch(
 
 // Full-attention Q/K prep for T tokens (ptq1.hip's bonsai_attn_qk per token):
 // qfull per token holds per head [q (256) | gate (256)]; q is RMS-normed with
-// qn and NEOX-roped over the first n_rot dims, gate copied out; k (in place)
+// qn, NEOX-roped over the first n_rot dims and written to q16 in f16 times
+// q16_scale (bonsai_fa_prefill's input), gate copied out; k (in place)
 // RMS-normed with kn and roped. Token t sits at position pos0 + t.
 // One wave per (head, token): grid (n_heads + n_kv_heads, T), block 32.
 extern "C" __global__ __launch_bounds__(32) void bonsai_attn_qk_batch(
-    const float* __restrict__ qfull, float* __restrict__ q, float* __restrict__ gate, float* __restrict__ k,
+    const float* __restrict__ qfull, _Float16* __restrict__ q16, float* __restrict__ gate, float* __restrict__ k,
     const float* __restrict__ qn, const float* __restrict__ kn, int pos0, int n_heads, int n_kv_heads,
-    int n_rot, float theta_base, float eps)
+    int n_rot, float theta_base, float eps, float q16_scale)
 {
     const int hd = 256;
     const int head = blockIdx.x, t = blockIdx.y;
@@ -782,7 +783,6 @@ extern "C" __global__ __launch_bounds__(32) void bonsai_attn_qk_batch(
     const bool is_q = head < n_heads;
     const int h = is_q ? head : head - n_heads;
     qfull += (size_t)t * n_heads * 2 * hd;
-    q += (size_t)t * n_heads * hd;
     gate += (size_t)t * n_heads * hd;
     k += (size_t)t * n_kv_heads * hd;
     float v[8];
@@ -804,14 +804,19 @@ extern "C" __global__ __launch_bounds__(32) void bonsai_attn_qk_batch(
         v[0] = x0 * c - x1 * s;
         v[1] = x0 * s + x1 * c;
     }
-    float* dst = is_q ? q + (size_t)h * hd : k + (size_t)h * hd;
-#pragma unroll
-    for (int j = 0; j < 8; j++) dst[lane + 32 * j] = v[j];
     if (is_q) {
+        // f16 for bonsai_fa_prefill, pre-scaled by q16_scale = log2(e) / sqrt(hd).
+        _Float16* d16 = q16 + (size_t)t * n_heads * hd + (size_t)h * hd;
+#pragma unroll
+        for (int j = 0; j < 8; j++) d16[lane + 32 * j] = (_Float16)(v[j] * q16_scale);
         const float* g = qfull + (size_t)h * 2 * hd + hd;
         float* gd = gate + (size_t)h * hd;
 #pragma unroll
         for (int j = 0; j < 8; j++) gd[lane + 32 * j] = g[lane + 32 * j];
+    } else {
+        float* dst = k + (size_t)h * hd;
+#pragma unroll
+        for (int j = 0; j < 8; j++) dst[lane + 32 * j] = v[j];
     }
 }
 
