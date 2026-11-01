@@ -2621,8 +2621,16 @@ impl ServeRuntime {
                 .request_policy
                 .operator_model
                 .as_deref()
-                .and_then(|model| crate::find_local_model_path(&self.paths, &self.registry, model))
-                .is_some_and(|operator| same(&operator))
+                .is_some_and(|model| {
+                    // A directory (an HF safetensors snapshot) is a model
+                    // source too; it is one canonical path, not a file.
+                    if Path::new(model).is_dir() {
+                        fs::canonicalize(model).is_ok_and(|dir| dir == target)
+                    } else {
+                        crate::find_local_model_path(&self.paths, &self.registry, model)
+                            .is_some_and(|operator| same(&operator))
+                    }
+                })
     }
 
     /// Drop every field that names the resident model, serve-side and in
