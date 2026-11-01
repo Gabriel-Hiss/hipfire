@@ -91,6 +91,7 @@ hipfire serve -d                      # background (setsid/nohup); polls /health
 hipfire serve qwen3.5:9b -d           # pre-warm a specific tag this run
 hipfire serve 0.0.0.0:11435 --api-key-file /absolute/private/key -d # key recommended on a non-loopback bind; see Security
 hipfire serve --no-prewarm -d         # bind first; load on first request
+hipfire serve --light -d             # no daemon until a request; it exits after 60 s idle
 hipfire serve --kv-mode q8 --idle-timeout 0 -d
 hipfire serve --tp 2 -d               # expert-parallel load (multi-GPU arches)
 hipfire serve --spec off -d           # plain AR (no MTP/DFlash) for every load, e.g. an A/B
@@ -152,6 +153,7 @@ environment variable.
 | `--model <m>` | Model tag/path to pre-warm for this process (same as the positional model) |
 | `--api-key-file <absolute-path>` | Protected printable-ASCII bearer file; overrides `serve.api_key_file` for this process |
 | `--no-prewarm` | Bind first and load on the first request instead of pre-warming |
+| `--light` | Light serve: no daemon until the first request, and it exits after `serve.light_idle_seconds` (default 60) idle; implies `--no-prewarm`. See [Light serve](#light-serve---light) |
 | `--kv-mode <m>` | KV preset for models this service loads (sent as the `kv_mode` load param; same contract as `run --kv-mode`) |
 | `--kv-k <f>` / `--kv-v <f>` | Qwen-only K / V format override for models this service loads |
 | `--kv-backend legacy\|vmm` | KV storage backend for models this service loads |
@@ -334,6 +336,38 @@ a keyed serve its assets and requests receive 401
 For the sealed MQ4R reproduction, default-model handoff, and copyable Hermes
 Agent / Pi custom-provider configuration, see
 [`GOLDEN-REDLINE.md`](GOLDEN-REDLINE.md).
+
+### Light serve (`--light`)
+
+`hipfire serve --light` (or `serve.light = true`) keeps only the HTTP
+process running while there is no work. Without it, serve starts the GPU
+`daemon` together with itself and keeps it until serve exits, even after
+`--idle-timeout` unloads the model.
+
+- At start, serve spawns no daemon, so nothing is allocated on the GPU and
+  the GPU lock stays free. `--light` implies `--no-prewarm`; `--model` names
+  the model the first request loads.
+- A request that loads a model (chat, embeddings, decide) starts the daemon
+  and loads the model before answering. It costs the daemon start plus the
+  model load: 2.7 s for EmbeddingGemma 2 text-only with warm kernels on
+  gfx1100.
+- After `serve.light_idle_seconds` (default 60; `--idle-timeout` overrides
+  it, and `0` keeps the daemon once started) with no request and no request
+  in flight, serve stops the daemon. Its exit frees every GPU allocation and
+  the GPU lock. The serve process stays at about 12 MB of RAM and no CPU
+  (Windows, measured with the daemon stopped).
+- While the daemon is stopped, other hipfire processes (`run`, `embed`,
+  `bench`) can take the GPU. While it runs, they fail to reserve it, as
+  they would against any serve.
+- `/v1/images/generations` loads no model, so on a light serve whose daemon
+  is stopped it fails until a chat or embeddings request has started it.
+
+`hipfire autostart enable [--model M] [--port P]` (Windows) starts a light
+serve at every logon: it writes the per-user `Run` registry value
+`hipfire-serve` with `"<this hipfire.exe>" serve --light --detach`, so the
+serve runs under that `hipfire.exe` and that user's `HIPFIRE_HOME`.
+`hipfire autostart status` prints the entry and `hipfire autostart disable`
+removes it (a running serve keeps running; `hipfire stop` stops it).
 
 ### `GET /health`
 
