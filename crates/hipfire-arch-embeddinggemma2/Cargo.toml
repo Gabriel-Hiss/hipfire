@@ -16,6 +16,8 @@ rdna-compute = { path = "../rdna-compute" }
 hip-bridge = { path = "../hip-bridge" }
 half = "2"
 serde_json = "1"
+# Load-time weight conversion (BF16 → F16 / F32) on the shared pool.
+rayon.workspace = true
 # Image preprocessing for the Gemma-4 vision leg (`crate::image`):
 # aspect-preserving BICUBIC resize + patchify. Decode itself is
 # `hipfire_runtime::imagedec` (PNG through this crate's `png` feature,

@@ -82,6 +82,39 @@ pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
+/// Elements per parallel conversion task. Tensors smaller than one task
+/// convert in a single one; the 537 MB embedding table splits into ~2000.
+const DECODE_CHUNK_ELEMS: usize = 1 << 16;
+
+/// Map the first `n` little-endian `W`-byte elements of `bytes` through `f`
+/// on the rayon pool. The output is written in place rather than zero-filled
+/// first, so the page faults of a fresh allocation (the 537 MB embedding
+/// table) spread over the pool too. The pool's threads are created once per
+/// process; a thread per tensor cost ~1300 thread starts per load.
+/// The caller has checked `bytes.len() >= n * W`.
+fn decode_elems<T: Send, const W: usize>(
+    bytes: &[u8],
+    n: usize,
+    f: impl Fn([u8; W]) -> T + Sync,
+) -> Vec<T> {
+    use rayon::prelude::*;
+    let src = &bytes[..n * W];
+    let mut out: Vec<T> = Vec::with_capacity(n);
+    out.spare_capacity_mut()[..n]
+        .par_chunks_mut(DECODE_CHUNK_ELEMS)
+        .zip(src.par_chunks(DECODE_CHUNK_ELEMS * W))
+        .for_each(|(dst, src)| {
+            for (slot, word) in dst.iter_mut().zip(src.chunks_exact(W)) {
+                slot.write(f(word.try_into().expect("chunks_exact yields W bytes")));
+            }
+        });
+    // SAFETY: the chunks above cover all `n` slots (`src` holds exactly
+    // `n * W` bytes, split at the same element boundaries as the output),
+    // and each slot was written exactly once.
+    unsafe { out.set_len(n) };
+    out
+}
+
 pub(crate) fn decode_f32(t: &TensorBytes<'_>, name: &str) -> Result<Vec<f32>, String> {
     let n = t.numel();
     if t.quant_type != 0xFF {
@@ -110,24 +143,17 @@ pub(crate) fn decode_f32(t: &TensorBytes<'_>, name: &str) -> Result<Vec<f32>, St
     match t.dtype.as_str() {
         "F32" => {
             need_bytes(4)?;
-            Ok(bytes[..n * 4]
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect())
+            Ok(decode_elems(bytes, n, f32::from_le_bytes))
         }
         "F16" => {
             need_bytes(2)?;
-            Ok(bytes[..n * 2]
-                .chunks_exact(2)
-                .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
-                .collect())
+            Ok(decode_elems(bytes, n, |c| f16::from_le_bytes(c).to_f32()))
         }
         "BF16" => {
             need_bytes(2)?;
-            Ok(bytes[..n * 2]
-                .chunks_exact(2)
-                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect())
+            Ok(decode_elems(bytes, n, |c| {
+                bf16_to_f32(u16::from_le_bytes(c))
+            }))
         }
         other => Err(format!(
             "tensor `{name}` has dtype {other} — expected F32/BF16/F16"
@@ -145,10 +171,7 @@ pub(crate) fn decode_f16(t: &TensorBytes<'_>, name: &str) -> Result<Vec<u16>, St
                 n * 2
             ));
         }
-        return Ok(t.bytes[..n * 2]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect());
+        return Ok(decode_elems(&t.bytes, n, u16::from_le_bytes));
     }
     if t.quant_type == 1 {
         let n = t.numel();
@@ -159,10 +182,21 @@ pub(crate) fn decode_f16(t: &TensorBytes<'_>, name: &str) -> Result<Vec<u16>, St
                 n * 2
             ));
         }
-        return Ok(t.bytes[..n * 2]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect());
+        return Ok(decode_elems(&t.bytes, n, u16::from_le_bytes));
+    }
+    // A raw BF16 tensor converts in one pass, with no f32 copy in between.
+    if t.quant_type == 0xFF && t.dtype == "BF16" {
+        let n = t.numel();
+        if t.bytes.len() < n * 2 {
+            return Err(format!(
+                "tensor `{name}`: {} bytes < {}",
+                t.bytes.len(),
+                n * 2
+            ));
+        }
+        return Ok(decode_elems(&t.bytes, n, |c| {
+            f16::from_f32(bf16_to_f32(u16::from_le_bytes(c))).to_bits()
+        }));
     }
     Ok(decode_f32(t, name)?
         .into_iter()

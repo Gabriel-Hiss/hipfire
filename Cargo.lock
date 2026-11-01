@@ -1361,6 +1361,7 @@ dependencies = [
  "hipfire-config",
  "hipfire-runtime",
  "image",
+ "rayon",
  "rdna-compute",
  "serde_json",
 ]
