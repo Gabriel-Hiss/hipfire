@@ -2143,6 +2143,9 @@ impl KernelCompiler {
             }
         }
         let mut to_compile: Vec<PreparedJob> = Vec::new();
+        // Cache hits whose Radiowave certification is checked after the scan,
+        // once per module (a module appears once per symbol here).
+        let mut certify: Vec<(String, PathBuf)> = Vec::new();
 
         for &(name, source, symbol) in kernels {
             if !valid_identifier(name) || !valid_identifier(symbol) {
@@ -2189,7 +2192,9 @@ impl KernelCompiler {
             let obj_path = self.cache_dir.join(hot_object_name(name, &src_hash));
 
             if nonempty_blob(&obj_path) {
-                self.ensure_radiowave_certification(name, &obj_path);
+                if !certify.iter().any(|(module, _)| module == name) {
+                    certify.push((name.to_owned(), obj_path.clone()));
+                }
                 self.compiled.insert(name.to_string(), obj_path);
                 continue;
             }
@@ -2203,7 +2208,9 @@ impl KernelCompiler {
                     } else {
                         legacy_obj
                     };
-                self.ensure_radiowave_certification(name, &hit_path);
+                if !certify.iter().any(|(module, _)| module == name) {
+                    certify.push((name.to_owned(), hit_path.clone()));
+                }
                 self.compiled.insert(name.to_string(), hit_path);
                 continue;
             }
@@ -2241,6 +2248,7 @@ impl KernelCompiler {
             }
         }
 
+        self.ensure_radiowave_certifications(&certify, jobs);
         let workers = jobs.min(to_compile.len());
         let queue = Arc::new(Mutex::new(to_compile.into_iter()));
         let mut batch = KernelBatch {
@@ -2296,6 +2304,27 @@ impl KernelCompiler {
             batch.handles.push(handle);
         }
         Ok(batch)
+    }
+
+    /// [`Self::ensure_radiowave_certification`] for every cache hit of a
+    /// batch, on up to `jobs` threads. Each check reads the code object and
+    /// parses its manifest (about 2 ms), so a route predicting the whole arch
+    /// inventory (364 modules on gfx1100) spent most of 0.75 s here on one
+    /// thread; the modules are independent and each owns its manifest file.
+    fn ensure_radiowave_certifications(&self, hits: &[(String, PathBuf)], jobs: usize) {
+        if hits.is_empty() || !self.has_hipcc {
+            return;
+        }
+        let per_thread = hits.len().div_ceil(jobs.clamp(1, hits.len()));
+        thread::scope(|scope| {
+            for part in hits.chunks(per_thread) {
+                scope.spawn(move || {
+                    for (name, path) in part {
+                        self.ensure_radiowave_certification(name, path);
+                    }
+                });
+            }
+        });
     }
 
     /// Join every worker before publishing results on the compiler owner thread.
