@@ -630,8 +630,8 @@ pub struct Tokenizer {
 /// lookup, verifying that every operand and every merged result is
 /// present in `token_to_id`. Returns `Err` on the first missing entry —
 /// see #203.
-fn resolve_merges(
-    merges_strings: &[(String, String)],
+fn resolve_merges<S: AsRef<str>>(
+    merges_strings: &[(S, S)],
     token_to_id: &HashMap<String, u32>,
 ) -> Result<(Vec<u32>, HashMap<(u32, u32), u32>), TokenizerError> {
     let mut merges = Vec::with_capacity(merges_strings.len());
@@ -639,22 +639,27 @@ fn resolve_merges(
         HashMap::with_capacity(merges_strings.len());
     let mut result_buf = String::new();
     for (rank, (l_str, r_str)) in merges_strings.iter().enumerate() {
-        let left = token_to_id.get(l_str.as_str()).copied().ok_or_else(|| {
-            TokenizerError::MissingMergeOperand {
-                rank,
-                left: l_str.clone(),
-                right: r_str.clone(),
-                missing_side: Side::Left,
-            }
-        })?;
-        let right = token_to_id.get(r_str.as_str()).copied().ok_or_else(|| {
-            TokenizerError::MissingMergeOperand {
-                rank,
-                left: l_str.clone(),
-                right: r_str.clone(),
-                missing_side: Side::Right,
-            }
-        })?;
+        let (l_str, r_str) = (l_str.as_ref(), r_str.as_ref());
+        let left =
+            token_to_id
+                .get(l_str)
+                .copied()
+                .ok_or_else(|| TokenizerError::MissingMergeOperand {
+                    rank,
+                    left: l_str.to_owned(),
+                    right: r_str.to_owned(),
+                    missing_side: Side::Left,
+                })?;
+        let right =
+            token_to_id
+                .get(r_str)
+                .copied()
+                .ok_or_else(|| TokenizerError::MissingMergeOperand {
+                    rank,
+                    left: l_str.to_owned(),
+                    right: r_str.to_owned(),
+                    missing_side: Side::Right,
+                })?;
         // Merged result string is `left + right` by BPE construction. Reuse
         // one scratch buffer across all rules.
         result_buf.clear();
@@ -732,7 +737,10 @@ fn build_byte_to_id(
 /// pre_tokenizer) means the model's tokenizer does NOT want a dummy
 /// prefix — see the `sp_dummy_prefix` field doc for the gemma4 failure
 /// mode that motivated this.
-fn sp_dummy_prefix_from_hf_json(tok: &serde_json::Value) -> bool {
+fn sp_dummy_prefix_from_hf_json(
+    normalizer: Option<&serde_json::Value>,
+    pre_tokenizer: Option<&serde_json::Value>,
+) -> bool {
     fn normalizer_prepends(n: &serde_json::Value) -> bool {
         match n.get("type").and_then(|v| v.as_str()) {
             Some("Prepend") => true,
@@ -764,8 +772,8 @@ fn sp_dummy_prefix_from_hf_json(tok: &serde_json::Value) -> bool {
             _ => false,
         }
     }
-    let normalizer = tok.get("normalizer").filter(|v| !v.is_null());
-    let pre_tokenizer = tok.get("pre_tokenizer").filter(|v| !v.is_null());
+    let normalizer = normalizer.filter(|v| !v.is_null());
+    let pre_tokenizer = pre_tokenizer.filter(|v| !v.is_null());
     // A tokenizer.json that declares NEITHER stage tells us nothing, and the
     // historic behaviour for those was an unconditional dummy prefix (the
     // LLaMA convention). Preserve that exactly — changing the default here
@@ -778,6 +786,217 @@ fn sp_dummy_prefix_from_hf_json(tok: &serde_json::Value) -> bool {
     }
     normalizer.map(normalizer_prepends).unwrap_or(false)
         || pre_tokenizer.map(pretokenizer_prepends).unwrap_or(false)
+}
+
+/// The keys of a HuggingFace `tokenizer.json` that the tokenizer reads, as
+/// a typed borrow of the input: the vocabulary object and the merge list
+/// (the bulk of a 32 MB, 262K-vocabulary file) keep unescaped strings as
+/// slices of the input, and the few small keys stay `Value`s. A
+/// whole-document `Value` instead made ~1.3M string allocations and cost
+/// about 0.3 s of a 0.4 s Gemma parse. Accepts only the well-formed shape;
+/// anything else fails and [`Tokenizer::from_hf_json`] falls back to the
+/// `Value` parse, which owns every error.
+#[derive(serde::Deserialize)]
+struct HfTokenizerJson<'a> {
+    #[serde(borrow)]
+    model: Option<HfModelJson<'a>>,
+    added_tokens: Option<serde_json::Value>,
+    normalizer: Option<serde_json::Value>,
+    pre_tokenizer: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct HfModelJson<'a> {
+    #[serde(borrow)]
+    vocab: Option<HfVocabJson<'a>>,
+    #[serde(borrow)]
+    merges: Option<HfMergesJson<'a>>,
+    ignore_merges: Option<serde_json::Value>,
+    unk_token: Option<serde_json::Value>,
+    byte_fallback: Option<serde_json::Value>,
+}
+
+/// A JSON string, borrowed from the input unless it had escapes.
+struct JsonStr<'a>(std::borrow::Cow<'a, str>);
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for JsonStr<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = JsonStr<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                s: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(JsonStr(std::borrow::Cow::Borrowed(s)))
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(JsonStr(std::borrow::Cow::Owned(s.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
+                Ok(JsonStr(std::borrow::Cow::Owned(s)))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+/// `model.vocab`: token → id in file order, ids as `u64` (anything else
+/// fails the typed parse).
+struct HfVocabJson<'a>(Vec<(std::borrow::Cow<'a, str>, u64)>);
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for HfVocabJson<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = HfVocabJson<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a token → id object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((token, id)) = map.next_entry::<JsonStr<'de>, u64>()? {
+                    out.push((token.0, id));
+                }
+                Ok(HfVocabJson(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// What one element of `model.merges` decodes to before the split rule.
+enum MergeValue<'a> {
+    Str(std::borrow::Cow<'a, str>),
+    Pair(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>),
+    Other,
+}
+
+/// Any JSON value: strings are kept, a two-string array becomes a pair, and
+/// everything else is consumed and reported as [`MergeValue::Other`].
+struct MergeValueVisitor;
+
+impl<'de> serde::de::Visitor<'de> for MergeValueVisitor {
+    type Value = MergeValue<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_borrowed_str<E: serde::de::Error>(self, s: &'de str) -> Result<Self::Value, E> {
+        Ok(MergeValue::Str(std::borrow::Cow::Borrowed(s)))
+    }
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(MergeValue::Str(std::borrow::Cow::Owned(s.to_owned())))
+    }
+    fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
+        Ok(MergeValue::Str(std::borrow::Cow::Owned(s)))
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(MergeValue::Other)
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(MergeValue::Other)
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(MergeValue::Other)
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(MergeValue::Other)
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(MergeValue::Other)
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(MergeValue::Other)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(MergeValue::Other)
+    }
+    /// `["a", "b"]`: exactly two strings make a pair; any other array is
+    /// skipped, as the `Value` path does.
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(2);
+        while let Some(item) = seq.next_element_seed(MergeSeed)? {
+            items.push(item);
+        }
+        Ok(match <[MergeValue<'de>; 2]>::try_from(items) {
+            Ok([MergeValue::Str(a), MergeValue::Str(b)]) => MergeValue::Pair(a, b),
+            _ => MergeValue::Other,
+        })
+    }
+}
+
+struct MergeSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for MergeSeed {
+    type Value = MergeValue<'de>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(MergeValueVisitor)
+    }
+}
+
+/// `model.merges` as `(left, right)` pairs, under the `Value` path's rule:
+/// an `"a b"` string splits at its first space, a two-string array is a
+/// pair, and every other element is skipped.
+struct HfMergesJson<'a>(Vec<(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>);
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for HfMergesJson<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = HfMergesJson<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a merge list")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use std::borrow::Cow;
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(value) = seq.next_element_seed(MergeSeed)? {
+                    match value {
+                        MergeValue::Pair(a, b) => out.push((a, b)),
+                        MergeValue::Str(Cow::Borrowed(s)) => {
+                            if let Some((a, b)) = s.split_once(' ') {
+                                out.push((Cow::Borrowed(a), Cow::Borrowed(b)));
+                            }
+                        }
+                        MergeValue::Str(Cow::Owned(s)) => {
+                            if let Some((a, b)) = s.split_once(' ') {
+                                out.push((Cow::Owned(a.to_owned()), Cow::Owned(b.to_owned())));
+                            }
+                        }
+                        MergeValue::Other => {}
+                    }
+                }
+                Ok(HfMergesJson(out))
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
+/// The non-bulk inputs of [`Tokenizer::from_hf_parts`], from either parse.
+struct HfExtras<'v> {
+    added_tokens: Option<&'v Vec<serde_json::Value>>,
+    normalizer: Option<&'v serde_json::Value>,
+    pre_tokenizer: Option<&'v serde_json::Value>,
+    /// `model.ignore_merges == true`.
+    ignore_merges: bool,
+    /// `model.unk_token` is absent or null.
+    no_unk_token: bool,
+    /// `model.byte_fallback == true`.
+    byte_fallback: bool,
 }
 
 impl Tokenizer {
@@ -897,6 +1116,16 @@ impl Tokenizer {
 
     /// Load tokenizer from HuggingFace tokenizer.json (embedded in HFQ metadata).
     pub fn from_hf_json(json_str: &str) -> Result<Self, TokenizerError> {
+        match Self::from_hf_json_typed(json_str) {
+            Some(tokenizer) => tokenizer,
+            None => Self::from_hf_json_value(json_str),
+        }
+    }
+
+    /// [`Self::from_hf_json`] through a whole-document `Value`: the path for
+    /// any input the typed parse does not accept, and the owner of every
+    /// load error.
+    fn from_hf_json_value(json_str: &str) -> Result<Self, TokenizerError> {
         let tok: serde_json::Value = serde_json::from_str(json_str)?;
         let model = tok
             .get("model")
@@ -907,37 +1136,27 @@ impl Tokenizer {
                 field: "model.vocab",
             },
         )?;
-        let vocab_size = vocab_map.len();
-
-        let mut vocab = vec![String::new(); vocab_size + 100];
-        let mut token_to_id = HashMap::with_capacity(vocab_size);
+        let mut vocab_entries = Vec::with_capacity(vocab_map.len());
         for (token, id_val) in vocab_map {
             let id = id_val.as_u64().ok_or(TokenizerError::MetadataMissing {
                 field: "model.vocab[*]: non-integer id",
-            })? as u32;
-            if (id as usize) >= vocab.len() {
-                vocab.resize(id as usize + 1, String::new());
-            }
-            vocab[id as usize] = token.clone();
-            token_to_id.insert(token.clone(), id);
+            })?;
+            vocab_entries.push((std::borrow::Cow::Borrowed(token.as_str()), id));
         }
 
-        let merges_strings: Vec<(String, String)> =
+        let merges: Vec<(&str, &str)> =
             if let Some(merges_arr) = model.get("merges").and_then(|v| v.as_array()) {
                 merges_arr
                     .iter()
                     .filter_map(|v| {
                         // HF tokenizer.json stores merges as either "a b" strings or ["a", "b"] arrays
                         if let Some(s) = v.as_str() {
-                            let parts: Vec<&str> = s.splitn(2, ' ').collect();
-                            if parts.len() == 2 {
-                                return Some((parts[0].to_string(), parts[1].to_string()));
-                            }
+                            return s.split_once(' ');
                         }
                         if let Some(arr) = v.as_array() {
                             if arr.len() == 2 {
                                 if let (Some(a), Some(b)) = (arr[0].as_str(), arr[1].as_str()) {
-                                    return Some((a.to_string(), b.to_string()));
+                                    return Some((a, b));
                                 }
                             }
                         }
@@ -947,9 +1166,84 @@ impl Tokenizer {
             } else {
                 Vec::new()
             };
+        let extras = HfExtras {
+            added_tokens: tok.get("added_tokens").and_then(|v| v.as_array()),
+            normalizer: tok.get("normalizer"),
+            pre_tokenizer: tok.get("pre_tokenizer"),
+            ignore_merges: model.get("ignore_merges").and_then(|v| v.as_bool()) == Some(true),
+            no_unk_token: model.get("unk_token").map_or(true, |v| v.is_null()),
+            byte_fallback: model.get("byte_fallback").and_then(|v| v.as_bool()) == Some(true),
+        };
+        let (vocab, token_to_id, max_vocab_chars) = Self::hf_vocab_tables(vocab_entries, &extras);
+        Self::from_hf_parts(vocab, token_to_id, max_vocab_chars, &merges, &extras)
+    }
 
+    /// [`Self::from_hf_json`] through [`HfTokenizerJson`]. `None` when the
+    /// input is not the well-formed shape (or a vocabulary key repeats,
+    /// which the `Value` map collapses): the caller then takes the `Value`
+    /// path, so the result and every error are the same either way.
+    fn from_hf_json_typed(json_str: &str) -> Option<Result<Self, TokenizerError>> {
+        let doc: HfTokenizerJson<'_> = serde_json::from_str(json_str).ok()?;
+        let model = doc.model?;
+        let vocab_entries = model.vocab?.0;
+        let merges = model.merges.map(|m| m.0).unwrap_or_default();
+        let extras = HfExtras {
+            added_tokens: doc.added_tokens.as_ref().and_then(|v| v.as_array()),
+            normalizer: doc.normalizer.as_ref(),
+            pre_tokenizer: doc.pre_tokenizer.as_ref(),
+            ignore_merges: model.ignore_merges.as_ref().and_then(|v| v.as_bool()) == Some(true),
+            no_unk_token: model.unk_token.as_ref().map_or(true, |v| v.is_null()),
+            byte_fallback: model.byte_fallback.as_ref().and_then(|v| v.as_bool()) == Some(true),
+        };
+        let entries = vocab_entries.len();
+        let (vocab, token_to_id, max_vocab_chars) = Self::hf_vocab_tables(vocab_entries, &extras);
+        if token_to_id.len() != entries {
+            return None;
+        }
+        Some(Self::from_hf_parts(
+            vocab,
+            token_to_id,
+            max_vocab_chars,
+            &merges,
+            &extras,
+        ))
+    }
+
+    /// `model.vocab` as the id → token vector (100 spare slots, grown to the
+    /// highest id) and the token → id map, plus the longest token in chars
+    /// when `ignore_merges` needs it. Ids truncate to `u32` as they always
+    /// did (`as u32`).
+    fn hf_vocab_tables(
+        entries: Vec<(std::borrow::Cow<'_, str>, u64)>,
+        extras: &HfExtras<'_>,
+    ) -> (Vec<String>, HashMap<String, u32>, usize) {
+        let mut vocab = vec![String::new(); entries.len() + 100];
+        let mut token_to_id = HashMap::with_capacity(entries.len());
+        let mut max_chars = 0;
+        for (token, id) in entries {
+            let id = id as u32;
+            if (id as usize) >= vocab.len() {
+                vocab.resize(id as usize + 1, String::new());
+            }
+            if extras.ignore_merges {
+                max_chars = max_chars.max(token.chars().count());
+            }
+            vocab[id as usize] = token.to_string();
+            token_to_id.insert(token.into_owned(), id);
+        }
+        (vocab, token_to_id, max_chars)
+    }
+
+    /// The rest of a tokenizer.json load, shared by both parses.
+    fn from_hf_parts<S: AsRef<str>>(
+        mut vocab: Vec<String>,
+        mut token_to_id: HashMap<String, u32>,
+        max_vocab_chars: usize,
+        merges_strings: &[(S, S)],
+        extras: &HfExtras<'_>,
+    ) -> Result<Self, TokenizerError> {
         let mut special_tokens: Vec<(String, u32)> = Vec::new();
-        if let Some(added) = tok.get("added_tokens").and_then(|v| v.as_array()) {
+        if let Some(added) = extras.added_tokens {
             for at in added {
                 if let (Some(content), Some(id)) = (
                     at.get("content").and_then(|v| v.as_str()),
@@ -1018,11 +1312,12 @@ impl Tokenizer {
         // SP dummy prefix is a property of the model's normalizer /
         // pre_tokenizer config, NOT of SentencePiece itself — read it from
         // the tokenizer.json instead of assuming the LLaMA convention.
-        let sp_dummy_prefix = sp_dummy_prefix_from_hf_json(&tok);
+        let sp_dummy_prefix = sp_dummy_prefix_from_hf_json(extras.normalizer, extras.pre_tokenizer);
         // GPT-2 pre-tokenizer: honor the tokenizer.json `Split` regex(es)
         // (compiled once, here); `None` → canonical fallback.
         let hf_pretok = if is_gpt2_bpe {
-            tok.get("pre_tokenizer")
+            extras
+                .pre_tokenizer
                 .filter(|v| !v.is_null())
                 .and_then(pretokenizer_from_hf_json)
         } else {
@@ -1031,29 +1326,18 @@ impl Tokenizer {
         // Recognized tokenizer.json `normalizer: NFC` (GPT-2 path only; the
         // SentencePiece path is untouched). Any other normalizer shape is
         // ignored, as before.
-        let normalizer_nfc = is_gpt2_bpe
-            && tok
-                .get("normalizer")
-                .map(normalizer_is_nfc)
-                .unwrap_or(false);
+        let normalizer_nfc =
+            is_gpt2_bpe && extras.normalizer.map(normalizer_is_nfc).unwrap_or(false);
         // HF BPE checks for an exact whole-pretoken vocabulary hit *before*
         // merging when `ignore_merges` is set. The model vocab alone determines
         // this bound (added tokens are handled separately before BPE).
-        let ignore_merges_max_chunk_bytes = (is_gpt2_bpe
-            && model.get("ignore_merges").and_then(|v| v.as_bool()) == Some(true))
-        .then(|| {
-            vocab_map
-                .keys()
-                .map(|s| s.chars().count())
-                .max()
-                .unwrap_or(0)
-        });
+        let ignore_merges_max_chunk_bytes =
+            (is_gpt2_bpe && extras.ignore_merges).then_some(max_vocab_chars);
 
-        let (merges, merge_pair_rank) = resolve_merges(&merges_strings, &token_to_id)?;
+        let (merges, merge_pair_rank) = resolve_merges(merges_strings, &token_to_id)?;
         // HF BPE drops a char it has no symbol for when there is neither an
         // `unk_token` nor `byte_fallback`; mirror that instead of refusing.
-        let byte_absent_ok = model.get("unk_token").map_or(true, |v| v.is_null())
-            && model.get("byte_fallback").and_then(|v| v.as_bool()) != Some(true);
+        let byte_absent_ok = extras.no_unk_token && !extras.byte_fallback;
         let byte_to_id = if is_gpt2_bpe {
             Some(build_byte_to_id(&token_to_id, byte_absent_ok)?)
         } else {
@@ -4295,6 +4579,10 @@ mod sp_dummy_prefix_tests {
     #[test]
     fn detection_signals() {
         use serde_json::json;
+        // The detector reads only these two keys of a tokenizer.json.
+        let sp_dummy_prefix_from_hf_json = |doc: &serde_json::Value| {
+            super::sp_dummy_prefix_from_hf_json(doc.get("normalizer"), doc.get("pre_tokenizer"))
+        };
         assert!(!sp_dummy_prefix_from_hf_json(&json!({
             "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
             "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious"}
