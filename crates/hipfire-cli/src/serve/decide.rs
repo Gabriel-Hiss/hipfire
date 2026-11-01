@@ -215,7 +215,17 @@ fn run_decide(
                     .map(|p| p.display().to_string())
             })
             .unwrap_or(target);
-        (runtime.engine.clone(), echo, session, calibration)
+        let engine = match runtime.engine() {
+            Ok(engine) => engine.clone(),
+            Err(e) => {
+                return DecideOutcome::Err {
+                    status: 503,
+                    message: format!("{e:#}"),
+                    required_max_seq: None,
+                }
+            }
+        };
+        (engine, echo, session, calibration)
     };
 
     let id = request_id();

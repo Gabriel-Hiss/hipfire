@@ -221,6 +221,12 @@ pub(crate) fn idle_model_expired(meta: &ServeMeta, idle_timeout: Duration) -> bo
         && meta.last_activity.elapsed() >= idle_timeout
 }
 
+/// Light serve: no request for `idle_timeout` and no load in progress. The
+/// caller stops the daemon only while no request holds an admission permit.
+pub(crate) fn idle_daemon_expired(meta: &ServeMeta, idle_timeout: Duration) -> bool {
+    meta.loading_model.is_none() && meta.last_activity.elapsed() >= idle_timeout
+}
+
 /// `serve.pid`: which process is serve and how to reach it.
 ///
 /// `token` is the `/health` instance token and is not a secret. `manage_token`
@@ -376,7 +382,11 @@ impl VmmBatchFlags {
 }
 
 pub(crate) struct ServeRuntime {
-    pub(crate) engine: Engine,
+    /// The daemon. `None` only on a light serve while it is stopped: before
+    /// the first request and after `serve.light_idle_seconds` without one.
+    /// `ensure_model` starts it again, so every path that loaded a model first
+    /// finds it running.
+    pub(crate) engine: Option<Engine>,
     pub(crate) paths: Paths,
     pub(crate) registry: RegistryV1,
     pub(crate) current_path: Option<PathBuf>,
@@ -1464,6 +1474,9 @@ fn detached_serve_command(executable: &Path, args: &ServeArgs, host: &str, port:
     if args.no_prewarm {
         command.arg("--no-prewarm");
     }
+    if args.light {
+        command.arg("--light");
+    }
     if let Some(model) = &args.model {
         command.arg("--model").arg(model);
     }
@@ -1801,13 +1814,20 @@ pub(crate) fn serve_foreground(
         .model
         .clone()
         .unwrap_or(config_string(&global, "serve.default_model")?);
+    // Light serve starts no daemon here: the first request does
+    // (`ensure_model`), so an idle serve holds no GPU memory or GPU lock.
+    let light = args.light || config_bool(&global, "serve.light")?;
     // Started for the pre-warm model, when it is on disk.
-    let prewarm_path = if args.no_prewarm {
+    let prewarm_path = if args.no_prewarm || light {
         None
     } else {
         crate::resolve_model_path(paths, &registry, &default_model)?
     };
-    let engine = spawner.spawn(prewarm_path.as_deref())?;
+    let engine = if light {
+        None
+    } else {
+        Some(spawner.spawn(prewarm_path.as_deref())?)
+    };
     let max_request_bytes = config_u64(&global, "serve.max_request_bytes")?;
     let max_queue = config_u64(&global, "serve.max_queue")? as usize;
     let queue_timeout = Duration::from_millis(config_u64(&global, "serve.queue_timeout_ms")?);
@@ -1900,10 +1920,11 @@ pub(crate) fn serve_foreground(
     }
     let retry_enabled = config_bool(&global, "serve.retry_enabled")?;
     let retry_backoff = Duration::from_millis(config_u64(&global, "serve.retry_backoff_ms")?);
-    let idle_timeout = Duration::from_secs(
-        args.idle_timeout
-            .unwrap_or(config_u64(&global, "serve.idle_timeout_seconds")?),
-    );
+    let idle_timeout = Duration::from_secs(match args.idle_timeout {
+        Some(seconds) => seconds,
+        None if light => config_u64(&global, "serve.light_idle_seconds")?,
+        None => config_u64(&global, "serve.idle_timeout_seconds")?,
+    });
     let request_policy = RequestModelPolicy {
         allow_pull: config_bool(&global, "serve.allow_request_pull")?,
         allow_paths: config_bool(&global, "serve.allow_request_paths")?,
@@ -2094,7 +2115,14 @@ pub(crate) fn serve_foreground(
             open_browser(&serve_ui_url(host, port));
         }
     }
-    if !args.no_prewarm {
+    if light {
+        eprintln!(
+            "[hipfire] light serve: the daemon starts on the first request and stops after {} s \
+             without one",
+            idle_timeout.as_secs()
+        );
+    }
+    if !args.no_prewarm && !light {
         let shared = Arc::clone(&shared);
         let pid_path = pid_path.clone();
         thread::spawn(move || {
@@ -2141,35 +2169,43 @@ pub(crate) fn serve_foreground(
                     .meta
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                idle_model_expired(&meta, shared.idle_timeout)
+                if light {
+                    idle_daemon_expired(&meta, shared.idle_timeout)
+                } else {
+                    idle_model_expired(&meta, shared.idle_timeout)
+                }
             };
             if !expired {
                 continue;
             }
-            let unloaded = {
-                let mut runtime = shared
-                    .runtime
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                // Inflight check INSIDE the runtime lock (TOCTOU): the old
-                // check-then-lock window let a request acquire its permit
-                // between the check and the unload — unloading the model
-                // out from under a live request. Under the lock, a request
-                // either has its permit (inflight != 0 → skip) or has not
-                // started (unload precedes it).
-                if shared.admission.inflight() != 0 {
-                    continue;
-                }
-                if runtime.current_path.is_some() {
-                    let result = runtime.engine.unload();
+            let mut runtime = shared
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            // Inflight check INSIDE the runtime lock (TOCTOU): the old
+            // check-then-lock window let a request acquire its permit
+            // between the check and the unload — unloading the model
+            // out from under a live request. Under the lock, a request
+            // either has its permit (inflight != 0 → skip) or has not
+            // started (unload precedes it).
+            if shared.admission.inflight() != 0 {
+                continue;
+            }
+            if light {
+                runtime.stop_idle_engine(&shared.meta);
+                continue;
+            }
+            let unloaded = match runtime.engine.as_ref() {
+                Some(engine) if runtime.current_path.is_some() => {
+                    let result = engine.unload();
                     if result.is_ok() {
                         runtime.clear_resident(&shared.meta);
                     }
                     result
-                } else {
-                    Ok(())
                 }
+                _ => Ok(()),
             };
+            drop(runtime);
             if unloaded.is_ok() {
                 let mut meta = shared
                     .meta
@@ -2262,7 +2298,7 @@ pub(crate) fn should_prewarm_qwen_mq4r_decode(
     qwen && mq4r && tp.unwrap_or(1) == 1
 }
 
-pub(crate) fn prewarm_qwen_mq4r_decode(engine: &mut Engine) -> Result<()> {
+pub(crate) fn prewarm_qwen_mq4r_decode(engine: &Engine) -> Result<()> {
     let response = engine.request(&serde_json::json!({
         "type": "bench_decode",
         "context_tokens": 64,
@@ -2307,9 +2343,13 @@ impl ServeRuntime {
         meta: &Mutex<ServeMeta>,
         origin: ModelOrigin,
     ) -> Result<hipfire_config::ResolvedConfig> {
-        if self.engine.exited() {
-            self.restart_engine(meta)?;
-            set_engine_state(meta, EngineState::Up);
+        match &self.engine {
+            None => self.start_engine(meta)?,
+            Some(engine) if engine.exited() => {
+                self.restart_engine(meta)?;
+                set_engine_state(meta, EngineState::Up);
+            }
+            Some(_) => {}
         }
         let card = crate::model_card(&self.paths, &self.registry, model);
         let (tag, entry) = (card.tag().map(str::to_owned), card.entry());
@@ -2429,7 +2469,8 @@ impl ServeRuntime {
             // the new one, so after a failed load nothing is resident. At
             // tp>1 it defers that unload until the new model is built, and a
             // failure leaves the old model in place.
-            let loaded = match self.engine.load(&path, params) {
+            let loaded = self.engine()?.load(&path, params);
+            let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     if self.tp.unwrap_or(1) <= 1 {
@@ -2442,7 +2483,8 @@ impl ServeRuntime {
             {
                 // The new model is resident but not recorded yet; clear the
                 // old record so the next request reloads.
-                if let Err(error) = prewarm_qwen_mq4r_decode(&mut self.engine) {
+                let warmed = prewarm_qwen_mq4r_decode(self.engine()?);
+                if let Err(error) = warmed {
                     self.clear_resident(meta);
                     return Err(error);
                 }
@@ -2612,6 +2654,46 @@ impl ServeRuntime {
         meta.engine_stats = None;
     }
 
+    /// The running daemon. Errors only on a light serve whose daemon is
+    /// stopped; `ensure_model` starts it.
+    pub(crate) fn engine(&self) -> Result<&Engine> {
+        self.engine.as_ref().ok_or_else(|| {
+            anyhow!(
+                "the daemon is stopped (light serve, idle); a request that names a model \
+                 starts it"
+            )
+        })
+    }
+
+    /// Light serve: start the daemon for a request.
+    fn start_engine(&mut self, meta: &Mutex<ServeMeta>) -> Result<()> {
+        let started = Instant::now();
+        let engine = self
+            .spawner
+            .spawn(None)
+            .context("starting the daemon for this request")?;
+        self.engine = Some(engine);
+        meta.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last_activity = Instant::now();
+        eprintln!(
+            "[hipfire] light serve: daemon started in {} ms",
+            started.elapsed().as_millis()
+        );
+        Ok(())
+    }
+
+    /// Light serve: stop an idle daemon. Its exit frees every GPU allocation
+    /// and the GPU lock; the next request starts a new one.
+    pub(crate) fn stop_idle_engine(&mut self, meta: &Mutex<ServeMeta>) {
+        let Some(engine) = self.engine.take() else {
+            return;
+        };
+        let status = engine.terminate();
+        self.clear_resident(meta);
+        eprintln!("[hipfire] light serve: idle, daemon stopped ({status})");
+    }
+
     /// Replace a daemon that exited: reap it (freeing its GPU memory), then
     /// spawn a new one with bounded, backed-off retries. Leaves
     /// `engine_state` at `Restarting` on success (the caller sets `Up` once it
@@ -2619,7 +2701,10 @@ impl ServeRuntime {
     /// that was resident, for the caller to reload.
     pub(crate) fn restart_engine(&mut self, meta: &Mutex<ServeMeta>) -> Result<Option<String>> {
         set_engine_state(meta, EngineState::Restarting);
-        let status = self.engine.terminate();
+        let status = self
+            .engine
+            .take()
+            .map_or_else(|| "not running".to_owned(), |engine| engine.terminate());
         let resident = self.resident_model.clone();
         let resident_path = self.current_path.clone();
         self.clear_resident(meta);
@@ -2629,7 +2714,7 @@ impl ServeRuntime {
         for attempt in 1..=attempts {
             match self.spawner.spawn(resident_path.as_deref()) {
                 Ok(engine) => {
-                    self.engine = engine;
+                    self.engine = Some(engine);
                     eprintln!("[hipfire] daemon restarted (attempt {attempt}/{attempts})");
                     return Ok(resident);
                 }
@@ -2664,7 +2749,9 @@ impl ServeRuntime {
         error: anyhow::Error,
     ) -> anyhow::Error {
         set_engine_state(meta, EngineState::Down);
-        self.engine.terminate();
+        if let Some(engine) = &self.engine {
+            engine.terminate();
+        }
         anyhow!(
             "multi-slot {what} failed: {error:#}; multi-slot serve has no backend without its \
              slot engine, so it fails closed instead of serving lazily"
@@ -2689,7 +2776,12 @@ pub(crate) fn supervise_engine(shared: &ServeShared) -> Result<()> {
         Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
     };
-    if !runtime.engine.exited() {
+    let Some(engine) = runtime.engine.as_ref() else {
+        // A light serve's stopped daemon is not a failure; the next request
+        // starts it.
+        return Ok(());
+    };
+    if !engine.exited() {
         return Ok(());
     }
     if let Some(model) = runtime.restart_engine(&shared.meta)? {
@@ -3153,6 +3245,20 @@ mod tests {
         assert!(meta.last_activity.elapsed() < Duration::from_secs(1));
     }
 
+    /// The light timer stops a daemon that holds no model (a failed load
+    /// still spawned one), but never one that is loading.
+    #[test]
+    fn light_idle_timer_expires_without_a_model_but_not_while_loading() {
+        let mut meta = idle_test_meta();
+        assert!(!idle_daemon_expired(&meta, Duration::from_secs(60)));
+        meta.loading_model = None;
+        meta.current_model = None;
+        assert!(!idle_model_expired(&meta, Duration::from_secs(60)));
+        assert!(idle_daemon_expired(&meta, Duration::from_secs(60)));
+        meta.last_activity = Instant::now();
+        assert!(!idle_daemon_expired(&meta, Duration::from_secs(60)));
+    }
+
     #[test]
     fn bind_and_pid_compatibility_parsers_cover_legacy_shapes() {
         assert_eq!(
@@ -3337,6 +3443,7 @@ mod tests {
             "qwen:test",
             "--detach",
             "--no-prewarm",
+            "--light",
             "--kv-mode",
             "q8",
             "--kv-k",
@@ -3383,6 +3490,7 @@ mod tests {
         for flag in [
             "--foreground-child",
             "--no-prewarm",
+            "--light",
             "--model",
             "--kv-mode",
             "--kv-k",
@@ -3410,6 +3518,7 @@ mod tests {
         assert_eq!(child.positionals, ["10.0.0.5", "9000"]);
         assert_eq!(child.model, args.model);
         assert_eq!(child.no_prewarm, args.no_prewarm);
+        assert!(child.light);
         assert_eq!(child.kv_mode, args.kv_mode);
         assert_eq!(child.kv_k, args.kv_k);
         assert_eq!(child.kv_v, args.kv_v);
@@ -4114,7 +4223,7 @@ mod tests {
         }
         let engine = engine.expect("fake daemon spawn exhausted ETXTBSY retries");
         let mut runtime = ServeRuntime {
-            engine,
+            engine: Some(engine),
             paths,
             registry: hipfire_registry::bundled().unwrap(),
             current_path: Some(PathBuf::from("/models/old.mq4")),

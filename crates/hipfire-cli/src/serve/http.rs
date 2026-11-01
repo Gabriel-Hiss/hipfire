@@ -1546,7 +1546,8 @@ async fn handle_embeddings(
                 .ensure_model(&name, &shared.meta, origin)
                 .map_err(|e| format!("loading {name}: {e}"))?;
         }
-        (runtime.engine.clone(), runtime.current_path.clone())
+        let engine = runtime.engine().map_err(|e| format!("{e:#}"))?.clone();
+        (engine, runtime.current_path.clone())
     };
     // The name a client knows the resident model by: the spelling it was
     // served under (`meta.current_model` mirrors `served_name` from the load
@@ -1637,9 +1638,17 @@ async fn handle_embeddings(
         });
         let _ = tx.send(result);
     });
-    let replies = rx
+    let outcome = rx
         .await
-        .map_err(|_| "embedding worker disconnected".to_string())??;
+        .map_err(|_| "embedding worker disconnected".to_string())?;
+    // Every embed is activity for the idle clock, which unloads the model (or
+    // stops a light serve's daemon) once it runs out.
+    shared
+        .meta
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_activity = Instant::now();
+    let replies = outcome?;
 
     let mut dim = 0;
     let mut input_tokens = 0;
@@ -1815,7 +1824,8 @@ async fn handle_images_generations(
 
     let (engine, loaded_model) = {
         let runtime = shared.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        (runtime.engine.clone(), runtime.current_path.clone())
+        let engine = runtime.engine().map_err(|e| format!("{e:#}"))?.clone();
+        (engine, runtime.current_path.clone())
     };
     // Same reporting rule as /v1/embeddings: echo the request spelling, then
     // the served name, not the canonicalized resident path.
@@ -1914,6 +1924,7 @@ async fn handle_images_generations(
     {
         let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
         meta.requests_served += 1;
+        meta.last_activity = Instant::now();
     }
     shared
         .metrics

@@ -948,6 +948,12 @@ pub(crate) struct ServeArgs {
     /// Do not load the configured default model before accepting requests.
     #[arg(long)]
     no_prewarm: bool,
+    /// Light serve: start no daemon until the first request and stop it after
+    /// `serve.light_idle_seconds` (default 60; `--idle-timeout` overrides)
+    /// without requests, so an idle serve holds no GPU memory. Implies
+    /// `--no-prewarm`; also `serve.light = true`.
+    #[arg(long)]
+    light: bool,
     /// KV cache mode for models loaded by this service.
     #[arg(long)]
     kv_mode: Option<String>,
@@ -3848,6 +3854,7 @@ fn chat_command(paths: &Paths, args: ChatArgs) -> Result<()> {
             model: None,
             detach: true,
             no_prewarm: true,
+            light: false,
             kv_mode: None,
             kv_k: None,
             kv_v: None,
@@ -16274,7 +16281,7 @@ effort = "high"
                 ),
                 metrics: crate::serve::metrics::Metrics::default(),
                 runtime: Mutex::new(ServeRuntime {
-                    engine,
+                    engine: Some(engine),
                     paths: paths.clone(),
                     registry,
                     current_path: None,
@@ -16952,7 +16959,13 @@ effort = "high"
         runtime.multi_slot_enabled = true;
         let error = crate::serve::prewarm(&mut runtime, &multi.shared.meta, "t20-load-fail.hfq")
             .unwrap_err();
-        assert!(runtime.engine.exited(), "the daemon is stopped");
+        assert!(
+            runtime
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.exited()),
+            "the daemon is stopped"
+        );
         drop(runtime);
         let message = format!("{error:#}");
         assert!(
@@ -16979,7 +16992,9 @@ effort = "high"
                 let mut runtime = h.shared.runtime.lock().unwrap();
                 runtime.multi_slot_enabled = multi_slot;
                 runtime.resident_model = Some("t20-load-fail.hfq".to_owned());
-                runtime.engine.terminate();
+                if let Some(engine) = &runtime.engine {
+                    engine.terminate();
+                }
             }
             let supervised = crate::serve::supervise_engine(&h.shared);
             let (status, health) = serve_health(h.port());
@@ -18545,6 +18560,8 @@ effort = "high"
                 .lock()
                 .unwrap()
                 .engine
+                .as_ref()
+                .unwrap()
                 .send(&serde_json::json!({
                     "type": kind,
                     "id": gen_id,

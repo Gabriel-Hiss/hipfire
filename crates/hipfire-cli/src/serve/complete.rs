@@ -2263,7 +2263,7 @@ pub(crate) fn complete_request_attempt(
         // wire id.
         let resolved = runtime.ensure_model(&model, &shared.meta, ModelOrigin::Request)?;
         if force_reset || (!runtime.cache_capable && !runtime.continuous_batch_capable) {
-            if let Err(error) = runtime.engine.reset(attempt_id) {
+            if let Err(error) = runtime.engine()?.reset(attempt_id) {
                 if force_reset {
                     // Rollback could not be attested: model state is unknown, so
                     // the next request must full-reload rather than trust it.
@@ -2433,7 +2433,7 @@ pub(crate) fn complete_request_attempt(
             // reasoning control the slot sampler cannot honor.
             require_multi_slot_support(&generate)?;
         }
-        let engine_clone = runtime.engine.clone();
+        let engine_clone = runtime.engine()?.clone();
         (
             generate,
             resolved,
@@ -2709,12 +2709,13 @@ pub(crate) fn complete_request_attempt(
             // The daemon exits after reporting a sticky GPU fault. Reap it now
             // so the next request respawns it instead of racing that exit.
             drop(engine_clone);
-            shared
+            let runtime = shared
                 .runtime
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .engine
-                .terminate();
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(engine) = &runtime.engine {
+                engine.terminate();
+            }
         }
     }
     let done = gen_result?;
@@ -3007,7 +3008,11 @@ pub(crate) fn complete_request_cancellable(
                         .runtime
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    runtime.engine.last_retry_reset_eligible() == Some(true)
+                    runtime
+                        .engine
+                        .as_ref()
+                        .and_then(|engine| engine.last_retry_reset_eligible())
+                        == Some(true)
                 };
                 if decide_retry(
                     &error,
