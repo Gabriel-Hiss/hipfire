@@ -1432,15 +1432,17 @@ async fn handle_generation(
 /// `POST /v1/embeddings` — the qwen3.5 multi-vector encoder (arch 17) and
 /// EmbeddingGemma-2 (arch 18).
 ///
-/// Body: `{"input": <string | [string] | {text, image_base64} |
-/// {text, images_base64:[…]} | [{content:[{type:"text"|"image_url",…}]}]>,
+/// Body: `{"input": <string | [input, …] | {text, image_base64} |
+/// {text, images_base64:[…]} | [{content:[{type:"text"|"image_url",…}]}, …]>,
 /// "model"?, "kind"?: "query"|"document", "dims"?}` — see
 /// [`crate::serve::embeddings::lower_embeddings_input`] for the accepted
-/// input spellings and the shape each refusal names. Reply is OpenAI-shaped
+/// input spellings and the shape each refusal names. A list carries one
+/// input per entry (the OpenAI batch form). Reply is OpenAI-shaped
 /// `{object:"list", data:[{object:"embedding", index, n_tokens,
-/// embedding:[f32…]}], model, usage}` where `embedding` is the flat
-/// `n_tokens × dim` token matrix (late interaction), not a pooled vector; an
-/// arch-18 single-vector model answers with `n_tokens: 1`.
+/// embedding:[f32…]}, …], model, usage}` with `data[i]` answering input `i`;
+/// each `embedding` is the flat `n_tokens × dim` token matrix (late
+/// interaction), not a pooled vector; an arch-18 single-vector model answers
+/// with `n_tokens: 1`.
 async fn handle_embeddings(
     shared: Arc<ServeShared>,
     body: serde_json::Value,
@@ -1458,15 +1460,13 @@ async fn handle_embeddings(
             ))
         }
     };
-    // One input per HTTP request; the multi-slot engine batches concurrent
-    // requests behind this endpoint. Every accepted spelling (bare string,
-    // one-element list, legacy object, typed content array) lowers to the
-    // daemon `embed` verb's `input`; a longer list or a bare content-part
-    // array refuses rather than silently dropping or half-reading inputs.
+    // Every accepted spelling (bare string, list of inputs, legacy object,
+    // typed content array) lowers to one daemon `embed` verb `input` per
+    // entry; a bare content-part array refuses rather than half-reading.
     let input = body
         .get("input")
         .ok_or_else(|| "input is required".to_string())?;
-    let input = crate::serve::embeddings::lower_embeddings_input(input)?;
+    let inputs = crate::serve::embeddings::lower_embeddings_input(input)?;
 
     let request_model = body
         .get("model")
@@ -1597,63 +1597,136 @@ async fn handle_embeddings(
         .or_else(|| loaded_model.as_ref().map(|p| p.display().to_string()))
         .unwrap_or_else(|| "unknown".to_string());
 
-    let id = request_id();
     // Optional Matryoshka width (embeddinggemma2): forwarded verbatim; arches
     // without MRL support refuse it in the embed body.
-    let mut request = serde_json::json!({
-        "type": "embed",
-        "id": id,
-        "kind": kind,
-        "input": input,
-    });
-    if let Some(d) = body.get("dims") {
-        request["dims"] = d.clone();
-    }
+    let dims = body.get("dims");
+    let requests: Vec<serde_json::Value> = inputs
+        .into_iter()
+        .map(|input| {
+            let mut request = serde_json::json!({
+                "type": "embed",
+                "id": request_id(),
+                "kind": kind,
+                "input": input,
+            });
+            if let Some(d) = dims {
+                request["dims"] = d.clone();
+            }
+            request
+        })
+        .collect();
+    // A multi-slot daemon merges concurrent embeds into one forward, so the
+    // inputs go out together; a sequential daemon serves one at a time, so
+    // there is nothing to overlap.
+    let in_flight = if is_eligible {
+        EMBED_INPUTS_IN_FLIGHT
+    } else {
+        1
+    };
 
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<serde_json::Value, String>>();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<serde_json::Value>, String>>();
     tokio::task::spawn_blocking(move || {
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.embed(&request)));
-        let result = match outcome {
-            Ok(Ok(done)) => Ok(done),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(payload) => Err(format!(
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            embed_inputs(&engine, &requests, in_flight)
+        }));
+        let result = outcome.unwrap_or_else(|payload| {
+            Err(format!(
                 "embedding worker panicked: {}",
-                payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "non-string panic payload".to_string())
-            )),
-        };
+                panic_message(&*payload)
+            ))
+        });
         let _ = tx.send(result);
     });
-    let done = rx
+    let replies = rx
         .await
-        .map_err(|_| "embedding worker disconnected".to_string())?
-        .map_err(|e| e)?;
+        .map_err(|_| "embedding worker disconnected".to_string())??;
 
-    let n_tokens = done.get("n_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-    let dim = done.get("dim").and_then(|v| v.as_u64()).unwrap_or(0);
-    let embeddings = done
-        .get("embeddings")
-        .cloned()
-        .unwrap_or(serde_json::Value::Array(vec![]));
+    let mut dim = 0;
+    let mut input_tokens = 0;
+    let mut data = Vec::with_capacity(replies.len());
+    for (index, mut reply) in replies.into_iter().enumerate() {
+        if index == 0 {
+            dim = reply.get("dim").and_then(|v| v.as_u64()).unwrap_or(0);
+        }
+        input_tokens += reply
+            .get("n_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let n_tokens = reply.get("n_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let embedding = reply
+            .as_object_mut()
+            .and_then(|o| o.remove("embeddings"))
+            .unwrap_or(serde_json::Value::Array(vec![]));
+        data.push(serde_json::json!({
+            "object": "embedding",
+            "index": index,
+            "n_tokens": n_tokens,
+            "embedding": embedding,
+        }));
+    }
     let payload = serde_json::json!({
         "object": "list",
-        "data": [{
-            "object": "embedding",
-            "index": 0,
-            "n_tokens": n_tokens,
-            "embedding": embeddings,
-        }],
+        "data": data,
         "model": model_echo,
-        "usage": { "prompt_tokens": done.get("n_input_tokens").cloned().unwrap_or(serde_json::json!(0)),
-                   "total_tokens": done.get("n_input_tokens").cloned().unwrap_or(serde_json::json!(0)) },
+        "usage": { "prompt_tokens": input_tokens, "total_tokens": input_tokens },
         // dim is reported top-level for clients that expect one vector.
         "dim": dim,
     });
     Ok(json_response(payload, 200))
+}
+
+/// Embeds one batch request keeps in flight on a multi-slot daemon. The
+/// daemon refuses past 32 concurrent slot workers, shared with every other
+/// request, so one batch takes half of that.
+const EMBED_INPUTS_IN_FLIGHT: usize = 16;
+
+/// Run one daemon `embed` per request, at most `in_flight` at a time, and
+/// return the replies in request order. The first failure fails the whole
+/// batch, named by its input index when the batch has more than one input.
+fn embed_inputs(
+    engine: &hipfire_client::Engine,
+    requests: &[serde_json::Value],
+    in_flight: usize,
+) -> Result<Vec<serde_json::Value>, String> {
+    let in_flight = in_flight.max(1);
+    let label = |i: usize, e: String| {
+        if requests.len() == 1 {
+            e
+        } else {
+            format!("input[{i}]: {e}")
+        }
+    };
+    let mut replies = Vec::with_capacity(requests.len());
+    for (chunk_index, chunk) in requests.chunks(in_flight).enumerate() {
+        let outcomes: Vec<Result<serde_json::Value, String>> = if let [request] = chunk {
+            vec![engine.embed(request).map_err(|e| e.to_string())]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|request| {
+                        let engine = engine.clone();
+                        scope.spawn(move || engine.embed(request).map_err(|e| e.to_string()))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|payload| {
+                            Err(format!(
+                                "embedding worker panicked: {}",
+                                panic_message(&*payload)
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for (offset, outcome) in outcomes.into_iter().enumerate() {
+            replies.push(outcome.map_err(|e| label(chunk_index * in_flight + offset, e))?);
+        }
+    }
+    Ok(replies)
 }
 
 async fn handle_images_generations(
@@ -2748,13 +2821,14 @@ mod tests {
     }
 
     /// Every `/v1/embeddings` input-shape refusal is the caller's request, not
-    /// a server fault: bare content arrays, list arity, marker/image count and
-    /// a bad data URL all answer 400.
+    /// a server fault: bare content arrays, an empty or malformed list,
+    /// marker/image count and a bad data URL all answer 400.
     #[test]
     fn embeddings_refusals_are_client_errors() {
         for message in [
             "input is required",
-            "input has 2 entries; this endpoint accepts one input per request",
+            "input is an empty list; send at least one input",
+            "input[1]: each input must be a string or an object (text, or {\"content\": […]}), not a number",
             "input looks like a bare content-part array — wrap the parts in a content object",
             "input content[0]: image_url is not valid base64: Invalid symbol 33",
             "embed: text carries 2 <|image|> marker(s) but the request has 1 image(s)",

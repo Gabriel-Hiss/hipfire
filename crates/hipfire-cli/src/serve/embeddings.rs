@@ -3,20 +3,21 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! `/v1/embeddings` input lowering: the request's `input` field, in every
-//! accepted spelling, onto the daemon `embed` verb's `input`.
+//! accepted spelling, onto one daemon `embed` verb `input` per entry.
 //!
-//! Accepted:
+//! Accepted (each spelling is one input; a list holds one or more of them):
 //!
 //! - `"text"` — one text input.
-//! - `["text"]` — the same, wrapped in a one-element list.
+//! - `["a", "b", …]` — one input per entry, in order (the OpenAI batch form);
+//!   the reply's `data[i]` answers entry `i`.
 //! - `{"text": …, "image_base64": …}` (or `{"text": …, "images_base64": […]}`)
 //!   — the object form, forwarded untouched: it predates the typed shape, so a
 //!   caller that worked before this parser existed keeps byte-identical
 //!   behaviour, and the daemon stays the validator of that spelling.
 //! - `[{"content": [{"type":"text","text":…},
-//!   {"type":"image_url","image_url":{"url":"data:image/…;base64,…"}}]}]` —
-//!   the llama.cpp/OpenAI typed form, one content object per input (this
-//!   endpoint takes one input per request). Text parts concatenate in order;
+//!   {"type":"image_url","image_url":{"url":"data:image/…;base64,…"}}]}, …]` —
+//!   the llama.cpp/OpenAI typed form, one content object per input. Text parts
+//!   concatenate in order;
 //!   image parts are decoded **here**, the route's one decode point (plain
 //!   base64 or a data URL), and re-encoded canonical `images_base64`, so
 //!   whatever the client sent, the daemon sees plain base64. The same holds
@@ -33,44 +34,45 @@
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
-/// Lower one `/v1/embeddings` `input` onto the daemon's `input` value.
-pub(crate) fn lower_embeddings_input(input: &Value) -> Result<Value, String> {
+/// Lower one `/v1/embeddings` `input` onto the daemon `input` of each entry,
+/// in request order. Never empty on success.
+pub(crate) fn lower_embeddings_input(input: &Value) -> Result<Vec<Value>, String> {
     match input {
-        Value::String(_) => Ok(input.clone()),
-        Value::Object(_) => {
-            if input.get("content").is_some() {
-                content_object(input)
-            } else if is_content_part(input) {
-                Err(bare_content_array())
-            } else {
-                Ok(input.clone())
-            }
-        }
         Value::Array(items) => {
             if items.iter().any(is_content_part) {
                 return Err(bare_content_array());
             }
-            match items.as_slice() {
-                [one] => match one {
-                    Value::String(_) => Ok(one.clone()),
-                    Value::Object(_) if one.get("content").is_some() => content_object(one),
-                    Value::Object(_) => Ok(one.clone()),
-                    Value::Array(_) => Err(bare_content_array()),
-                    other => Err(format!(
-                        "input entries must be a string or a {{\"content\": […]}} object, \
-                         not {}",
-                        json_kind(other)
-                    )),
-                },
-                other => Err(format!(
-                    "input has {} entries; this endpoint accepts one input per request",
-                    other.len()
-                )),
+            if items.is_empty() {
+                return Err("input is an empty list; send at least one input".into());
             }
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    lower_one(item).map_err(|e| {
+                        if items.len() == 1 {
+                            e
+                        } else {
+                            format!("input[{i}]: {e}")
+                        }
+                    })
+                })
+                .collect()
         }
+        other => lower_one(other).map(|one| vec![one]),
+    }
+}
+
+/// Lower one input (a list entry or the whole non-list `input`).
+fn lower_one(input: &Value) -> Result<Value, String> {
+    match input {
+        Value::String(_) => Ok(input.clone()),
+        Value::Object(_) if input.get("content").is_some() => content_object(input),
+        Value::Object(_) if is_content_part(input) => Err(bare_content_array()),
+        Value::Object(_) => Ok(input.clone()),
+        Value::Array(_) => Err(bare_content_array()),
         other => Err(format!(
-            "input must be a string, a one-element list, or a {{\"content\": […]}} object, \
-             not {}",
+            "each input must be a string or an object (text, or {{\"content\": […]}}), not {}",
             json_kind(other)
         )),
     }
@@ -296,8 +298,11 @@ fn json_kind(v: &Value) -> &'static str {
 mod tests {
     use super::*;
 
+    /// The single input a one-input request lowers to.
     fn lowered(input: Value) -> Value {
-        lower_embeddings_input(&input).expect("input lowers")
+        let mut all = lower_embeddings_input(&input).expect("input lowers");
+        assert_eq!(all.len(), 1, "expected one input, got {all:?}");
+        all.pop().unwrap()
     }
 
     fn refused(input: Value) -> String {
@@ -316,12 +321,29 @@ mod tests {
     }
 
     #[test]
-    fn a_longer_list_is_refused_by_its_length() {
-        let message = refused(json!(["a", "b"]));
-        assert!(
-            message.contains("2 entries") && message.contains("one input per request"),
-            "{message}"
-        );
+    fn a_longer_list_lowers_to_one_input_per_entry_in_order() {
+        let all = lower_embeddings_input(&json!([
+            "a",
+            {"content": [{"type": "text", "text": "b"}]},
+            "c"
+        ]))
+        .expect("list lowers");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0], json!("a"));
+        assert_eq!(all[1]["text"], json!("b"));
+        assert_eq!(all[2], json!("c"));
+    }
+
+    #[test]
+    fn an_empty_list_is_refused() {
+        assert!(refused(json!([])).contains("empty list"));
+    }
+
+    #[test]
+    fn a_bad_entry_in_a_list_is_refused_by_index() {
+        let message = refused(json!(["a", 7]));
+        assert!(message.starts_with("input[1]:"), "{message}");
+        assert!(message.contains("a number"), "{message}");
     }
 
     #[test]
