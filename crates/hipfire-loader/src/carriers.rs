@@ -375,29 +375,35 @@ fn start_ple_table_worker(
 }
 
 fn resolve_source_meta(src: &ModelSource, path: &str) -> Result<SourceMeta, String> {
+    let tokenizer = match src {
+        ModelSource::Hfq(hfq) => {
+            hipfire_runtime::tokenizer::Tokenizer::from_hfq_metadata(&hfq.metadata_json)
+                .map_err(|e| format!("tokenizer not found: {e}"))?
+        }
+        ModelSource::Dir(source) => tokenizer_from_dir(source)?,
+    };
+    let (chat_template, chat_template_source, arch_id) = source_template(src, path);
+    Ok(SourceMeta {
+        tokenizer,
+        chat_template,
+        chat_template_source,
+        arch_id,
+    })
+}
+
+/// The chat template (with its provenance) and arch id of a source, for a
+/// carrier that parses its tokenizer itself.
+fn source_template(src: &ModelSource, path: &str) -> (Option<String>, Option<String>, u32) {
     match src {
         ModelSource::Hfq(hfq) => {
-            let tokenizer =
-                hipfire_runtime::tokenizer::Tokenizer::from_hfq_metadata(&hfq.metadata_json)
-                    .map_err(|e| format!("tokenizer not found: {e}"))?;
             let (chat_template, chat_template_source) = resolve_chat_template(hfq, path);
-            Ok(SourceMeta {
-                tokenizer,
-                chat_template,
-                chat_template_source,
-                arch_id: hfq.arch_id,
-            })
+            (chat_template, chat_template_source, hfq.arch_id)
         }
         ModelSource::Dir(source) => {
             let arch_id = source.arch_id();
             let (chat_template, chat_template_source) =
                 resolve_dir_chat_template(source, path, arch_id);
-            Ok(SourceMeta {
-                tokenizer: tokenizer_from_dir(source)?,
-                chat_template,
-                chat_template_source,
-                arch_id,
-            })
+            (chat_template, chat_template_source, arch_id)
         }
     }
 }
@@ -10832,19 +10838,21 @@ impl Carrier for EmbeddingGemma2Carrier {
             .into());
         }
         dir_diag(&src);
-        let meta = resolve_source_meta(&src, ctx.path)?;
-        let bundle = hipfire_arch_embeddinggemma2::load_embed_gemma_bundle(src, ctx)?;
+        // The bundle parses `tokenizer.json` once, off the weight-upload
+        // thread, and hands back the unmodified tokenizer for the skeleton.
+        let (chat_template, chat_template_source, arch_id) = source_template(&src, ctx.path);
+        let (bundle, tokenizer) = hipfire_arch_embeddinggemma2::load_embed_gemma_bundle(src, ctx)?;
         Ok(LoadedModel {
             state: Some(Box::new(bundle)),
             speculator: None,
             ..LoadedModel::skeleton(
-                meta.arch_id,
-                meta.tokenizer,
+                arch_id,
+                tokenizer,
                 ctx.max_seq,
                 ctx.max_seq,
                 ctx.path.to_string(),
-                meta.chat_template,
-                meta.chat_template_source,
+                chat_template,
+                chat_template_source,
             )
         })
     }

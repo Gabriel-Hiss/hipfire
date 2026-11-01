@@ -105,13 +105,27 @@ fn apply_folded_sidecars(cfg: &mut EmbedConfig, folded: &serde_json::Value) {
 
 /// Load + fix up the tokenizer for either source kind.
 fn load_tokenizer(st: &dyn ModelSourceTrait, cfg: &EmbedConfig) -> Result<Tokenizer, String> {
-    let mut tok = match st.tokenizer_json_path() {
-        Some(p) => Tokenizer::from_tokenizer_json(&p)
+    let tok = parse_tokenizer(st.tokenizer_json_path().as_deref(), st.metadata_json())?;
+    fix_tokenizer(tok, cfg)
+}
+
+/// The tokenizer as the source stores it: `tokenizer.json` when the source
+/// has one, else the HFQ metadata.
+fn parse_tokenizer(
+    tokenizer_json: Option<&Path>,
+    metadata_json: &str,
+) -> Result<Tokenizer, String> {
+    match tokenizer_json {
+        Some(p) => Tokenizer::from_tokenizer_json(p)
             .map_err(|e| format!("embeddinggemma2: tokenizer: {e}"))?
-            .ok_or("embeddinggemma2: tokenizer.json present but unparseable")?,
-        None => Tokenizer::from_hfq_metadata(st.metadata_json())
-            .map_err(|e| format!("embeddinggemma2: tokenizer from metadata: {e}"))?,
-    };
+            .ok_or_else(|| "embeddinggemma2: tokenizer.json present but unparseable".to_owned()),
+        None => Tokenizer::from_hfq_metadata(metadata_json)
+            .map_err(|e| format!("embeddinggemma2: tokenizer from metadata: {e}")),
+    }
+}
+
+/// The arch-18 fixups and checks over a parsed tokenizer.
+fn fix_tokenizer(mut tok: Tokenizer, cfg: &EmbedConfig) -> Result<Tokenizer, String> {
     // This vocabulary is a ▁-style BPE model, and the generic SentencePiece
     // greedy-longest path is not merge-rank BPE: on ordinary text it takes a
     // longer literal piece than the merge ranks form, so it diverges from HF
@@ -155,10 +169,13 @@ fn load_tokenizer(st: &dyn ModelSourceTrait, cfg: &EmbedConfig) -> Result<Tokeni
     Ok(tok)
 }
 
+/// Load the bundle for the loader, and the tokenizer exactly as the source
+/// stores it (before the arch-18 fixups) for the `LoadedModel` the loader
+/// wraps around it, from one parse of `tokenizer.json`.
 pub fn load_embed_gemma_bundle(
     src: ModelSource,
     ctx: &mut LoadCtx<'_>,
-) -> Result<EmbedGemmaBundle, String> {
+) -> Result<(EmbedGemmaBundle, Tokenizer), String> {
     // Sidecar policy (the documented `vision.mode` ladder): an explicit
     // `params.vision` / `HIPFIRE_VISION_SIDECAR` path from admission wins;
     // otherwise `off` resolves nothing (text-only, no tower VRAM) while
@@ -168,7 +185,11 @@ pub fn load_embed_gemma_bundle(
         None if ctx.vision_mode != "off" => hipfire_runtime::sidecar::resolve_vl_sidecar(ctx.path),
         None => None,
     };
-    load_embed_gemma_with_vision(ctx.gpu, src, vision_path.as_deref())
+    let (bundle, raw) = load_bundle(ctx.gpu, src, vision_path.as_deref(), true)?;
+    Ok((
+        bundle,
+        raw.expect("load_bundle keeps the raw tokenizer when asked"),
+    ))
 }
 
 /// The loader body without [`LoadCtx`] (the slot engine calls the
@@ -203,6 +224,21 @@ pub fn load_embed_gemma_with_vision(
     src: ModelSource,
     sidecar_path: Option<&Path>,
 ) -> Result<EmbedGemmaBundle, String> {
+    load_bundle(gpu, src, sidecar_path, false).map(|(bundle, _)| bundle)
+}
+
+/// The loader body. `keep_raw` also returns the tokenizer before its
+/// arch-18 fixups.
+///
+/// Parsing the 32 MB `tokenizer.json` costs about 0.4 s of CPU and needs no
+/// GPU, so it runs on its own thread while this one uploads the weights;
+/// its errors still fail the load, after the weights are freed.
+fn load_bundle(
+    gpu: &mut rdna_compute::Gpu,
+    src: ModelSource,
+    sidecar_path: Option<&Path>,
+    keep_raw: bool,
+) -> Result<(EmbedGemmaBundle, Option<Tokenizer>), String> {
     let st: &dyn ModelSourceTrait = match &src {
         ModelSource::Hfq(h) => h,
         ModelSource::Dir(d) => d,
@@ -216,15 +252,85 @@ pub fn load_embed_gemma_with_vision(
     } else if let Some(folded) = meta.get("sentence_transformers") {
         apply_folded_sidecars(&mut config, folded);
     }
+    let config = config;
+    let tokenizer_json = st.tokenizer_json_path();
+    let metadata_json = st.metadata_json();
 
-    let tokenizer = load_tokenizer(st, &config)?;
+    let (weights, tokenizer, raw, vision, audio) = std::thread::scope(|scope| {
+        let parsing = scope.spawn(|| {
+            let raw = parse_tokenizer(tokenizer_json.as_deref(), metadata_json)?;
+            let kept = keep_raw.then(|| raw.clone());
+            Ok::<_, String>((fix_tokenizer(raw, &config)?, kept))
+        });
+        let weights = load_text_weights(gpu, &src, sidecar_path, &config)?;
+        let parsed = parsing
+            .join()
+            .unwrap_or_else(|_| Err("embeddinggemma2: tokenizer thread panicked".to_owned()));
+        let (tokenizer, raw) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                weights.free_gpu(gpu);
+                return Err(e);
+            }
+        };
+        let (vision, audio) = load_towers(gpu, &config, sidecar_path)?;
+        Ok((weights, tokenizer, raw, vision, audio))
+    })?;
 
+    eprintln!(
+        "  embeddinggemma2: {} layers ({}), hidden {}, embed {}→{}, window {}, \
+         query/doc max {}/{} tokens, {}",
+        config.num_layers,
+        layer_type_summary(&config),
+        config.hidden_size,
+        config.hidden_size,
+        config.embedding_dim,
+        config.sliding_window,
+        config.query_length,
+        config.document_length,
+        match (&vision, &audio) {
+            (Some(_), Some(_)) => "vision + audio towers resident",
+            (Some(_), None) => "vision tower resident",
+            (None, Some(_)) => "audio tower resident",
+            (None, None) => "text-only (no sidecar)",
+        },
+    );
+
+    if hipfire_config::developer_var("HIPFIRE_EMBED_DEBUG")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        let (f, t) = gpu.hip.get_vram_info().unwrap_or((0, 0));
+        eprintln!(
+            "  [embed-debug] after load: VRAM {} MB free / {} MB",
+            f / (1024 * 1024),
+            t / (1024 * 1024)
+        );
+    }
+    let bundle = EmbedGemmaBundle {
+        config,
+        weights,
+        tokenizer,
+        vision,
+        audio,
+    };
+    Ok((bundle, raw))
+}
+
+/// The source screens and the text backbone upload.
+fn load_text_weights(
+    gpu: &mut rdna_compute::Gpu,
+    src: &ModelSource,
+    sidecar_path: Option<&Path>,
+    config: &EmbedConfig,
+) -> Result<crate::weights::EmbedWeights, String> {
     // Screen every container this load will decode, both sources, before any
     // GPU work: the host decode path has no arm for the GGUF/Maple-side Q4K
     // (qt=4) or the typed-Qwen4 qt=53, and the shared decoder's response to an
     // unknown type is a `panic!` — which would take the daemon and any resident
     // model down mid-load. See `refuse_unsupported_quant_types`.
-    crate::weights::refuse_unsupported_quant_types(&src)?;
+    crate::weights::refuse_unsupported_quant_types(src)?;
     if let Some(p) = sidecar_path {
         match ModelSource::from_path(&p.to_string_lossy()) {
             Ok(vsrc) => crate::weights::refuse_unsupported_quant_types(&vsrc)?,
@@ -240,7 +346,7 @@ pub fn load_embed_gemma_with_vision(
     // PLE tensors are required exactly when the config declares a PLE width
     // — a checkpoint/config mismatch is a load error, not a silent
     // zero-filled PLE.
-    let has_ple = crate::weights::EmbedWeights::source_has_ple(&src);
+    let has_ple = crate::weights::EmbedWeights::source_has_ple(src);
     if (config.ple_dim > 0) != has_ple {
         return Err(format!(
             "embeddinggemma2: config declares hidden_size_per_layer_input={} but the \
@@ -250,8 +356,15 @@ pub fn load_embed_gemma_with_vision(
         ));
     }
 
-    let weights = load_weights(gpu, &src, &config)?;
+    load_weights(gpu, src, config)
+}
 
+/// The two towers from the `.vl` sidecar, when one resolved.
+fn load_towers(
+    gpu: &mut rdna_compute::Gpu,
+    config: &EmbedConfig,
+    sidecar_path: Option<&Path>,
+) -> Result<(Option<VisionTower>, Option<crate::audio_tower::AudioTower>), String> {
     // ── the two towers (the `.vl` sidecar) ─────────────────────────────
     // A resolved but absent/mis-stamped sidecar is a LOAD ERROR: a text-only
     // bundle that then refuses every image (or every clip) would hide the
@@ -325,45 +438,7 @@ pub fn load_embed_gemma_with_vision(
             (vision, audio)
         }
     };
-
-    eprintln!(
-        "  embeddinggemma2: {} layers ({}), hidden {}, embed {}→{}, window {}, \
-         query/doc max {}/{} tokens, {}",
-        config.num_layers,
-        layer_type_summary(&config),
-        config.hidden_size,
-        config.hidden_size,
-        config.embedding_dim,
-        config.sliding_window,
-        config.query_length,
-        config.document_length,
-        match (&vision, &audio) {
-            (Some(_), Some(_)) => "vision + audio towers resident",
-            (Some(_), None) => "vision tower resident",
-            (None, Some(_)) => "audio tower resident",
-            (None, None) => "text-only (no sidecar)",
-        },
-    );
-
-    if hipfire_config::developer_var("HIPFIRE_EMBED_DEBUG")
-        .ok()
-        .as_deref()
-        == Some("1")
-    {
-        let (f, t) = gpu.hip.get_vram_info().unwrap_or((0, 0));
-        eprintln!(
-            "  [embed-debug] after load: VRAM {} MB free / {} MB",
-            f / (1024 * 1024),
-            t / (1024 * 1024)
-        );
-    }
-    Ok(EmbedGemmaBundle {
-        config,
-        weights,
-        tokenizer,
-        vision,
-        audio,
-    })
+    Ok((vision, audio))
 }
 
 /// What a media span's rows are.
