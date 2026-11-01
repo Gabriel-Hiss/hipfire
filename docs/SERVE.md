@@ -362,12 +362,28 @@ process running while there is no work. Without it, serve starts the GPU
 - `/v1/images/generations` loads no model, so on a light serve whose daemon
   is stopped it fails until a chat or embeddings request has started it.
 
-`hipfire autostart enable [--model M] [--port P]` (Windows) starts a light
-serve at every logon: it writes the per-user `Run` registry value
-`hipfire-serve` with `"<this hipfire.exe>" serve --light --detach`, so the
-serve runs under that `hipfire.exe` and that user's `HIPFIRE_HOME`.
-`hipfire autostart status` prints the entry and `hipfire autostart disable`
-removes it (a running serve keeps running; `hipfire stop` stops it).
+`hipfire autostart` (Windows) runs a light serve in the background beside
+the main install, for example an embeddings model for a memory backend while
+the main serve holds a chat model:
+
+- `hipfire autostart enable [--model M] [--port P]` sets up the background
+  serve, starts it, and writes the per-user `Run` registry value
+  `hipfire-serve`, which starts it again at every logon. It listens on the
+  main `serve.port` + 1 unless `--port` says otherwise.
+- The background serve has its own hipfire home, `<HIPFIRE_HOME>/autostart`:
+  its own `config.toml`, `serve.pid` and `serve.log`, and copies of
+  `hipfire.exe` and the daemon in `bin/`, so a rebuild never finds them
+  locked. Run `enable` again after a rebuild to update the copies. Models
+  come from the main install's models directory. Set its options with
+  `HIPFIRE_HOME=<HIPFIRE_HOME>/autostart hipfire config set …`, for example
+  `vision.mode off` for a text-only embeddings model.
+- Its daemon reserves the GPU in a lock directory of its own, so it runs
+  while the main install's daemon holds the card, and the other way round.
+  Both then hold VRAM at once; the background daemon stops after
+  `serve.light_idle_seconds` without a request, like any light serve.
+- `hipfire autostart start` / `stop` start and stop the background serve,
+  `status` prints the logon entry and whether it runs, and `disable` removes
+  the entry and stops it.
 
 ### `GET /health`
 
