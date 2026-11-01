@@ -49,6 +49,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod autostart;
 mod bench_concurrency;
 mod bench_power;
 mod calibrate;
@@ -146,6 +147,8 @@ pub(crate) enum Commands {
     Stop(StopArgs),
     /// Stop and start the native HTTP service.
     Restart(ServeArgs),
+    /// Start a light serve at Windows logon (enable, disable, status).
+    Autostart(autostart::AutostartArgs),
     /// Derive or split the Flash-Next PLE row sidecars (`<model>.ple-q4`, `<base>.ple-q8`).
     Ple(ple::PleArgs),
     /// Write a keyed NPU trunk calibration from offline measurement inputs.
@@ -1114,6 +1117,7 @@ fn run() -> Result<()> {
         #[cfg(target_os = "linux")]
         Some(Commands::Doctor(args)) => doctor::doctor_command(&paths, args),
         Some(Commands::Fit(args)) => fit::fit_command(&paths, args),
+        Some(Commands::Autostart(args)) => autostart::autostart_command(args),
         Some(Commands::Rm(args)) => rm_command(&paths, args),
         Some(Commands::Diag(output)) => diag_command(&paths, output),
         Some(Commands::Ps(output)) => ps_command(&paths, output),
