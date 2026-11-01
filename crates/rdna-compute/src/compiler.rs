@@ -663,36 +663,121 @@ fn probe_device_compiler() -> DeviceCompilerProbe {
     let disabled = hipfire_config::developer_var_os("HIPFIRE_NO_DEVICE_COMPILER")
         .is_some_and(|v| v != "0" && !v.is_empty());
 
-    let hipcc_out = if disabled || resolved_hipcc.is_none() {
-        None
+    let (has_hipcc, toolchain_id) = if disabled || resolved_hipcc.is_none() {
+        (false, String::new())
     } else {
-        let mut probe = Command::new(&hipcc_bin);
-        probe.arg("--version");
-        if let Some(root) = &rocm_env_root {
-            probe.env("ROCM_PATH", root);
+        let probe_cache = ToolchainProbeCache::new(&hipcc_bin, rocm_env_root.as_deref());
+        match probe_cache.as_ref().and_then(ToolchainProbeCache::lookup) {
+            Some(toolchain_id) => (true, toolchain_id),
+            None => {
+                let mut probe = Command::new(&hipcc_bin);
+                probe.arg("--version");
+                if let Some(root) = &rocm_env_root {
+                    probe.env("ROCM_PATH", root);
+                }
+                match probe.output() {
+                    Ok(out) if out.status.success() => {
+                        let toolchain_id = String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if let Some(cache) = &probe_cache {
+                            cache.store(&toolchain_id);
+                        }
+                        (true, toolchain_id)
+                    }
+                    _ => (false, String::new()),
+                }
+            }
         }
-        probe.output().ok()
     };
-    let has_hipcc = hipcc_out
-        .as_ref()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    let toolchain_id = hipcc_out
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        })
-        .unwrap_or_default();
     DeviceCompilerProbe {
         hipcc_bin,
         rocm_env_root,
         has_hipcc,
         toolchain_id,
         disabled,
+    }
+}
+
+/// `hipcc --version` launches the compiler driver (about 0.6 s on Windows,
+/// where hipcc is a batch wrapper) on every daemon start, only to read a
+/// line that changes when the compiler install does. The line is cached in
+/// the kernel cache root, keyed by the compiler binary, its install's
+/// `.info/version` and LLVM `clang` (path, size, mtime) and the `ROCM_PATH`
+/// handed to it, so any reinstall or switch of toolchain probes again. Only
+/// successful probes are stored.
+struct ToolchainProbeCache {
+    path: PathBuf,
+    fingerprint: String,
+}
+
+impl ToolchainProbeCache {
+    const FILE: &'static str = "toolchain-probe.v1";
+
+    fn new(hipcc_bin: &Path, rocm_env_root: Option<&Path>) -> Option<Self> {
+        Some(Self {
+            path: default_cache_root().join(Self::FILE),
+            fingerprint: Self::fingerprint(hipcc_bin, rocm_env_root)?,
+        })
+    }
+
+    /// `None` when the compiler binary cannot be inspected: then nothing is
+    /// cached and the probe runs.
+    fn fingerprint(hipcc_bin: &Path, rocm_env_root: Option<&Path>) -> Option<String> {
+        fn file_identity(path: &Path) -> Option<String> {
+            let meta = std::fs::metadata(path).ok()?;
+            let mtime = meta
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            Some(format!("{}:{}:{mtime}", path.display(), meta.len()))
+        }
+        let mut parts = vec![format!("hipcc={}", file_identity(hipcc_bin)?)];
+        if let Some(root) = hipcc_bin.parent().and_then(Path::parent) {
+            let version =
+                std::fs::read_to_string(root.join(".info").join("version")).unwrap_or_default();
+            parts.push(format!("version={}", version.trim()));
+            let llvm_bin = root.join("lib").join("llvm").join("bin");
+            let clang = ["clang.exe", "clang"]
+                .iter()
+                .find_map(|name| file_identity(&llvm_bin.join(name)))
+                .unwrap_or_default();
+            parts.push(format!("clang={clang}"));
+        }
+        parts.push(format!(
+            "rocm_path={}",
+            rocm_env_root
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ));
+        Some(parts.join("\t"))
+    }
+
+    fn lookup(&self) -> Option<String> {
+        let text = std::fs::read_to_string(&self.path).ok()?;
+        let (fingerprint, toolchain_id) = text.split_once('\n')?;
+        (fingerprint == self.fingerprint).then(|| toolchain_id.trim_end().to_owned())
+    }
+
+    /// Best effort: a failed write only means the next start probes again.
+    /// Written through a same-dir temp and a rename, so a concurrent reader
+    /// sees the old record or the new one, never a torn one.
+    fn store(&self, toolchain_id: &str) {
+        let Some(dir) = self.path.parent() else {
+            return;
+        };
+        let tmp = dir.join(format!(".{}.{}", Self::FILE, unique_token()));
+        let record = format!("{}\n{toolchain_id}\n", self.fingerprint);
+        if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&tmp, record).is_ok() {
+            if std::fs::rename(&tmp, &self.path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
 }
 
