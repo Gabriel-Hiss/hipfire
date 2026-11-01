@@ -1314,6 +1314,33 @@ pub static FIELDS: &[ConfigField] = &[
         "Seconds before idle model unload; zero disables."
     ),
     field!(
+        "serve.light",
+        "serve_light",
+        Serve,
+        Process,
+        DefaultValue::Bool(false),
+        ValueRule::Bool,
+        false,
+        false,
+        None,
+        "Light serve: no daemon until the first request, and the daemon exits after \
+         serve.light_idle_seconds without requests, so an idle serve holds no GPU memory \
+         and no GPU lock. Implies --no-prewarm."
+    ),
+    field!(
+        "serve.light_idle_seconds",
+        "serve_light_idle_seconds",
+        Serve,
+        Process,
+        DefaultValue::Integer(60),
+        ValueRule::Integer { min: 1, max: 86400 },
+        false,
+        false,
+        None,
+        "Light serve: seconds without requests before the daemon exits; \
+         --idle-timeout overrides it."
+    ),
+    field!(
         "serve.max_request_bytes",
         "max_request_bytes",
         Serve,
