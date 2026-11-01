@@ -5045,3 +5045,169 @@ mod nfc_exactness_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod hf_json_parse_tests {
+    //! `from_hf_json` parses well-formed files through the typed borrow
+    //! (`from_hf_json_typed`) and everything else through a whole-document
+    //! `Value`. The `Value` path is the reference: a typed parse that
+    //! differs from it in any field would re-tokenize a model.
+
+    use super::*;
+    use serde_json::json;
+
+    fn assert_same(typed: &Tokenizer, reference: &Tokenizer) {
+        assert_eq!(typed.vocab, reference.vocab);
+        assert_eq!(typed.token_to_id, reference.token_to_id);
+        assert_eq!(typed.merges, reference.merges);
+        assert_eq!(typed.merge_pair_rank, reference.merge_pair_rank);
+        assert_eq!(typed.byte_to_id, reference.byte_to_id);
+        assert_eq!(typed.special_tokens, reference.special_tokens);
+        assert_eq!(
+            (typed.bos_id, typed.eos_id, typed.eot_id, typed.add_bos),
+            (
+                reference.bos_id,
+                reference.eos_id,
+                reference.eot_id,
+                reference.add_bos
+            )
+        );
+        assert_eq!(typed.is_gpt2_bpe, reference.is_gpt2_bpe);
+        assert_eq!(typed.sp_dummy_prefix, reference.sp_dummy_prefix);
+        assert_eq!(typed.normalizer_nfc, reference.normalizer_nfc);
+        assert_eq!(
+            typed.ignore_merges_max_chunk_bytes,
+            reference.ignore_merges_max_chunk_bytes
+        );
+        let splitters = |t: &Tokenizer| {
+            t.hf_pretok.as_ref().map(|p| {
+                p.splitters
+                    .iter()
+                    .map(|s| (s.source.clone(), s.drop_gaps, s.digit_groups))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(splitters(typed), splitters(reference));
+    }
+
+    fn both(doc: &serde_json::Value) -> (Tokenizer, Tokenizer) {
+        let text = doc.to_string();
+        let typed = Tokenizer::from_hf_json_typed(&text)
+            .expect("the typed parse accepts a well-formed file")
+            .expect("typed load");
+        let reference = Tokenizer::from_hf_json_value(&text).expect("Value load");
+        (typed, reference)
+    }
+
+    /// SentencePiece shape: escaped and non-ASCII tokens (which cannot be
+    /// borrowed), string merges split at the first space only, skipped
+    /// merge entries, added tokens and a Prepend normalizer.
+    #[test]
+    fn typed_parse_matches_value_parse_on_a_sentencepiece_file() {
+        let doc = json!({
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<unk>": 0, "<s>": 1, "</s>": 2, "▁": 3, "a": 4, "b": 5,
+                    "▁a": 6, "ab": 7, "a b": 8, "q\"t": 9, "\n": 10, "é": 11,
+                    "▁ab": 12, "\\": 13, "b c": 14, "ab c": 15
+                },
+                "merges": ["▁ a", "a b", "▁a b", "nospace", "a b c", 7, null, {"x": 1}],
+                "unk_token": "<unk>",
+                "byte_fallback": true
+            },
+            "added_tokens": [
+                {"id": 20, "content": "<|im_start|>", "special": true},
+                {"id": 21, "content": "<pad>", "special": false},
+                {"content": "no-id"}
+            ],
+            "normalizer": {"type": "Sequence", "normalizers": [
+                {"type": "Prepend", "prepend": "▁"},
+                {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
+            ]},
+            "pre_tokenizer": null,
+            "decoder": {"type": "ByteFallback"}
+        });
+        let (typed, reference) = both(&doc);
+        assert_same(&typed, &reference);
+        assert_eq!(
+            typed.merges.len(),
+            4,
+            "\"a b c\" splits at its first space; \"nospace\" and the non-strings are skipped"
+        );
+        for text in ["a b", "ab ab", "<|im_start|>a", "é\n"] {
+            assert_eq!(typed.encode(text), reference.encode(text), "{text:?}");
+        }
+    }
+
+    /// GPT-2 byte-level shape: array merges (including malformed arrays),
+    /// a Split pre-tokenizer, an NFC normalizer and `ignore_merges`.
+    #[test]
+    fn typed_parse_matches_value_parse_on_a_byte_level_file() {
+        let mut vocab = serde_json::Map::new();
+        for b in 0u32..=255 {
+            vocab.insert(byte_to_gpt2_char(b as u8).to_string(), json!(b));
+        }
+        for (i, token) in ["Ġt", "he", "Ġthe", "Ġ\u{1F600}"].iter().enumerate() {
+            vocab.insert((*token).to_string(), json!(256 + i));
+        }
+        let doc = json!({
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": [["Ġ", "t"], ["h", "e"], ["Ġt", "he"], ["a"], ["a", "b", "c"], ["a", 1]],
+                "ignore_merges": true,
+                "unk_token": null
+            },
+            "added_tokens": [{"id": 300, "content": "<|endoftext|>", "special": true}],
+            "normalizer": {"type": "NFC"},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "\\s+|\\w+|[^\\s\\w]+"},
+                 "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false}
+            ]}
+        });
+        let (typed, reference) = both(&doc);
+        assert_same(&typed, &reference);
+        assert!(typed.is_gpt2_bpe && typed.normalizer_nfc);
+        for text in ["the the", "  the\n", "<|endoftext|>the"] {
+            assert_eq!(typed.encode(text), reference.encode(text), "{text:?}");
+        }
+    }
+
+    /// A repeated vocabulary key collapses in the `Value` map (last id,
+    /// first position); the typed parse declines it so the result is the
+    /// reference's.
+    #[test]
+    fn a_repeated_vocab_key_takes_the_value_path() {
+        let text = r#"{"model":{"vocab":{"a":0,"b":1,"a":2},"merges":[]}}"#;
+        assert!(Tokenizer::from_hf_json_typed(text).is_none());
+        let loaded = Tokenizer::from_hf_json(text).unwrap();
+        let reference = Tokenizer::from_hf_json_value(text).unwrap();
+        assert_same(&loaded, &reference);
+        assert_eq!(loaded.token_to_id.get("a"), Some(&2));
+    }
+
+    /// Malformed files fail with the `Value` path's errors.
+    #[test]
+    fn malformed_files_keep_the_value_path_errors() {
+        let non_integer = r#"{"model":{"vocab":{"a":"zero"},"merges":[]}}"#;
+        assert!(matches!(
+            Tokenizer::from_hf_json(non_integer),
+            Err(TokenizerError::MetadataMissing {
+                field: "model.vocab[*]: non-integer id"
+            })
+        ));
+        let no_vocab = r#"{"model":{"vocab":null}}"#;
+        assert!(matches!(
+            Tokenizer::from_hf_json(no_vocab),
+            Err(TokenizerError::MetadataMissing {
+                field: "model.vocab"
+            })
+        ));
+        assert!(matches!(
+            Tokenizer::from_hf_json(r#"{"model":{"vocab":{"a":0},"merges":["a q"]}}"#),
+            Err(TokenizerError::MissingMergeOperand { .. })
+        ));
+    }
+}
