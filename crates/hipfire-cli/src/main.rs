@@ -147,7 +147,7 @@ pub(crate) enum Commands {
     Stop(StopArgs),
     /// Stop and start the native HTTP service.
     Restart(ServeArgs),
-    /// Start a light serve at Windows logon (enable, disable, status).
+    /// Run a light serve in the background beside the main install, started at Windows logon.
     Autostart(autostart::AutostartArgs),
     /// Derive or split the Flash-Next PLE row sidecars (`<model>.ple-q4`, `<base>.ple-q8`).
     Ple(ple::PleArgs),
@@ -1048,16 +1048,20 @@ pub(crate) struct Paths {
 impl Paths {
     /// A missing home directory is a clean CLI error, not a panic.
     fn discover() -> Result<Self> {
-        let config = ConfigPaths::try_discover()?;
+        Ok(Self::from_config(ConfigPaths::try_discover()?))
+    }
+
+    /// The paths of the hipfire home `config` describes.
+    fn from_config(config: ConfigPaths) -> Self {
         let root = config.root.clone();
-        Ok(Self {
+        Self {
             models: config.models.clone(),
             registry: RegistryPaths {
                 cache: root.join("registry.cache.json"),
             },
             root,
             config,
-        })
+        }
     }
 }
 
@@ -1117,7 +1121,7 @@ fn run() -> Result<()> {
         #[cfg(target_os = "linux")]
         Some(Commands::Doctor(args)) => doctor::doctor_command(&paths, args),
         Some(Commands::Fit(args)) => fit::fit_command(&paths, args),
-        Some(Commands::Autostart(args)) => autostart::autostart_command(args),
+        Some(Commands::Autostart(args)) => autostart::autostart_command(&paths, args),
         Some(Commands::Rm(args)) => rm_command(&paths, args),
         Some(Commands::Diag(output)) => diag_command(&paths, output),
         Some(Commands::Ps(output)) => ps_command(&paths, output),

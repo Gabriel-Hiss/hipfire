@@ -2,16 +2,24 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! `hipfire autostart`: start a light serve when the user logs in to Windows.
+//! `hipfire autostart`: a light serve that runs in the background beside the
+//! main install, started at every Windows logon.
 //!
-//! The entry is a value under the per-user `Run` key, which needs no
-//! administrator rights and runs at that user's logon. It starts this
-//! `hipfire.exe` as `serve --light --detach`, so the serve that comes up holds
-//! no daemon and no GPU memory until the first request.
+//! The background serve has its own hipfire home, `<home>/autostart`: its own
+//! `serve.pid`, `serve.log` and `config.toml`, and copies of `hipfire.exe` and
+//! the daemon in `bin/`, so it runs while a serve of the main install runs and
+//! never holds the build output open. It reads models from the main install's
+//! models directory and listens on the main `serve.port` + 1 by default. Its
+//! daemon reserves the GPU in a lock directory of its own (`HIPFIRE_LOCK_DIR`),
+//! so it shares the card with the main install's daemon instead of failing
+//! while that one holds it.
+//!
+//! The logon entry is a value under the per-user `Run` key (no administrator
+//! rights) that runs `<home>\autostart\bin\hipfire.exe autostart start`.
 
-use anyhow::{bail, Result};
+use crate::Paths;
+use anyhow::Result;
 use clap::{Args, Subcommand};
-use std::path::Path;
 
 #[derive(Args, Debug)]
 pub(crate) struct AutostartArgs {
@@ -22,106 +30,99 @@ pub(crate) struct AutostartArgs {
 #[derive(Subcommand, Debug)]
 #[cfg_attr(not(windows), allow(dead_code))]
 enum AutostartAction {
-    /// Start a light serve (`serve --light --detach`) at every Windows logon,
-    /// with this hipfire executable.
+    /// Set up the background light serve with this hipfire, start it, and
+    /// start it at every Windows logon. Run it again after a rebuild to update
+    /// the copied binaries.
     Enable {
-        /// Model the serve loads on its first request (default:
-        /// `serve.default_model`).
+        /// Model the serve loads on its first request (default: the background
+        /// home's `serve.default_model`).
         #[arg(long)]
         model: Option<String>,
-        /// Port to serve on (default: `serve.port`).
+        /// Port to serve on (default: the main `serve.port` + 1).
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Remove the logon entry. A running serve keeps running; `hipfire stop`
-    /// stops it.
+    /// Remove the logon entry and stop the background serve.
     Disable,
-    /// Print the logon entry, if there is one.
+    /// Start the background serve now; the logon entry runs this.
+    Start,
+    /// Stop the background serve; the logon entry stays.
+    Stop,
+    /// Print the logon entry and whether the background serve runs.
     Status,
 }
 
-#[cfg(windows)]
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-#[cfg(windows)]
-const RUN_VALUE: &str = "hipfire-serve";
-
-pub(crate) fn autostart_command(args: AutostartArgs) -> Result<()> {
+pub(crate) fn autostart_command(paths: &Paths, args: AutostartArgs) -> Result<()> {
     #[cfg(windows)]
     {
-        windows::run(args.action)
+        windows::run(paths, args.action)
     }
     #[cfg(not(windows))]
     {
-        let _ = args;
-        bail!(
+        let _ = (paths, args);
+        anyhow::bail!(
             "hipfire autostart registers a Windows logon entry; elsewhere run \
              `hipfire serve --light` from your service manager (for example a systemd user unit)"
         )
     }
 }
 
-/// The command line the logon entry runs.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn logon_command(executable: &Path, model: Option<&str>, port: Option<u16>) -> Result<String> {
-    let mut words = vec![
-        quote_arg(&executable.display().to_string())?,
-        "serve".to_owned(),
-        "--light".to_owned(),
-        "--detach".to_owned(),
-    ];
-    if let Some(model) = model {
-        words.push("--model".to_owned());
-        words.push(quote_arg(model)?);
-    }
-    if let Some(port) = port {
-        words.push(port.to_string());
-    }
-    Ok(words.join(" "))
-}
-
-/// One argument for a Windows command line (`CommandLineToArgvW` rules).
-/// Backslashes are literal except before a quote, so a quoted argument
-/// doubles its trailing backslashes to keep its closing quote.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn quote_arg(arg: &str) -> Result<String> {
-    if arg.contains('"') {
-        bail!("{arg:?} contains a double quote, which a logon command cannot carry");
-    }
-    if arg.is_empty() {
-        return Ok("\"\"".to_owned());
-    }
-    if !arg.contains([' ', '\t']) {
-        return Ok(arg.to_owned());
-    }
-    let trailing = arg.len() - arg.trim_end_matches('\\').len();
-    Ok(format!("\"{arg}{}\"", "\\".repeat(trailing)))
-}
-
 #[cfg(windows)]
 mod windows {
-    use super::{logon_command, AutostartAction, RUN_KEY, RUN_VALUE};
-    use anyhow::{bail, Context, Result};
+    use super::AutostartAction;
+    use crate::Paths;
+    use anyhow::{anyhow, bail, Context, Result};
+    use hipfire_config::ConfigPaths;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    pub(super) fn run(action: AutostartAction) -> Result<()> {
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_VALUE: &str = "hipfire-serve";
+
+    pub(super) fn run(paths: &Paths, action: AutostartAction) -> Result<()> {
+        let background = background_paths(paths);
         match action {
             AutostartAction::Enable { model, port } => {
+                stop_if_running(&background)?;
+                let bin = background.root.join("bin");
+                std::fs::create_dir_all(&bin)
+                    .with_context(|| format!("creating {}", bin.display()))?;
                 let executable =
                     std::env::current_exe().context("locating this hipfire executable")?;
-                let command = logon_command(&executable, model.as_deref(), port)?;
+                let daemon = crate::find_daemon(paths).ok_or_else(|| {
+                    anyhow!("no daemon binary for this install; build it or set HIPFIRE_DAEMON_BIN")
+                })?;
+                install_binary(&executable, &bin.join("hipfire.exe"))?;
+                install_binary(&daemon, &bin.join("daemon.exe"))?;
+                let port = match port {
+                    Some(port) => port,
+                    None => main_port(paths)?,
+                };
+                crate::set_global_config(&background, "serve.port", &port.to_string())?;
+                if let Some(model) = model {
+                    crate::set_global_config(&background, "serve.default_model", &model)?;
+                }
+                let command = format!("\"{}\" autostart start", bin.join("hipfire.exe").display());
                 reg(&[
                     "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &command, "/f",
                 ])?;
                 println!("hipfire autostart enabled: at logon, {command}");
-                Ok(())
+                start(&background)
             }
             AutostartAction::Disable => {
-                if registered()?.is_none() {
+                if registered()?.is_some() {
+                    reg(&["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])?;
+                    println!("hipfire autostart disabled");
+                } else {
                     println!("hipfire autostart is not enabled");
-                    return Ok(());
                 }
-                reg(&["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])?;
-                println!("hipfire autostart disabled (a running serve keeps running)");
+                stop_if_running(&background).map(drop)
+            }
+            AutostartAction::Start => start(&background),
+            AutostartAction::Stop => {
+                if !stop_if_running(&background)? {
+                    println!("the background serve is not running");
+                }
                 Ok(())
             }
             AutostartAction::Status => {
@@ -129,9 +130,105 @@ mod windows {
                     Some(command) => println!("hipfire autostart enabled: at logon, {command}"),
                     None => println!("hipfire autostart is not enabled"),
                 }
+                match running(&background) {
+                    Some(record) => println!(
+                        "background serve running (PID {}, port {}, home {})",
+                        record.pid,
+                        record
+                            .port
+                            .map_or_else(|| "unknown".to_owned(), |port| port.to_string()),
+                        background.root.display()
+                    ),
+                    None => println!(
+                        "background serve not running (home {})",
+                        background.root.display()
+                    ),
+                }
                 Ok(())
             }
         }
+    }
+
+    /// The background serve's hipfire home, reading the main install's models.
+    fn background_paths(paths: &Paths) -> Paths {
+        let mut config = ConfigPaths::under(paths.root.join("autostart"));
+        config.models = paths.models.clone();
+        Paths::from_config(config)
+    }
+
+    /// The main install's `serve.port` + 1.
+    fn main_port(paths: &Paths) -> Result<u16> {
+        let (_, resolved) = crate::resolved_global(paths, true)?;
+        let port = crate::config_u64(&resolved, "serve.port")?;
+        u16::try_from(port)
+            .ok()
+            .and_then(|port| port.checked_add(1))
+            .ok_or_else(|| anyhow!("serve.port {port} leaves no next port; pass --port"))
+    }
+
+    /// Copy `source` to `target` unless both name the same file (`enable` run
+    /// from the installed copy).
+    fn install_binary(source: &Path, target: &Path) -> Result<()> {
+        if let (Ok(a), Ok(b)) = (std::fs::canonicalize(source), std::fs::canonicalize(target)) {
+            if a == b {
+                return Ok(());
+            }
+        }
+        std::fs::copy(source, target)
+            .map(drop)
+            .with_context(|| format!("copying {} to {}", source.display(), target.display()))
+    }
+
+    /// The live `serve.pid` record of the background serve.
+    fn running(background: &Paths) -> Option<crate::serve::ServePidRecord> {
+        let raw = std::fs::read_to_string(background.root.join("serve.pid")).ok()?;
+        crate::serve::parse_pid_record(&raw)
+            .filter(|record| crate::process_identity::pid_alive(record.pid))
+    }
+
+    fn start(background: &Paths) -> Result<()> {
+        let executable = background.root.join("bin").join("hipfire.exe");
+        if !executable.is_file() {
+            bail!(
+                "{} is missing; run `hipfire autostart enable` first",
+                executable.display()
+            );
+        }
+        background_hipfire(&executable, background, &["serve", "--light", "--detach"])
+    }
+
+    /// Stop the background serve if it runs; whether it ran.
+    fn stop_if_running(background: &Paths) -> Result<bool> {
+        if running(background).is_none() {
+            return Ok(false);
+        }
+        let installed = background.root.join("bin").join("hipfire.exe");
+        let executable: PathBuf = if installed.is_file() {
+            installed
+        } else {
+            std::env::current_exe().context("locating this hipfire executable")?
+        };
+        background_hipfire(&executable, background, &["stop"])?;
+        Ok(true)
+    }
+
+    /// Run `executable args` as the background serve's hipfire: its home, the
+    /// main install's models, and a GPU lock directory of its own.
+    fn background_hipfire(executable: &Path, background: &Paths, args: &[&str]) -> Result<()> {
+        let status = Command::new(executable)
+            .args(args)
+            .env("HIPFIRE_HOME", &background.root)
+            .env("HIPFIRE_MODELS_DIR", &background.models)
+            .env("HIPFIRE_LOCK_DIR", background.root.join("gpu-locks"))
+            .status()
+            .with_context(|| format!("running {}", executable.display()))?;
+        if !status.success() {
+            bail!(
+                "`hipfire {}` for the background serve failed ({status})",
+                args.join(" ")
+            );
+        }
+        Ok(())
     }
 
     /// The registered command, or `None` when the value does not exist.
@@ -164,35 +261,5 @@ mod windows {
             );
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn logon_command_quotes_paths_with_spaces_and_keeps_their_closing_quote() {
-        let command = logon_command(
-            Path::new(r"C:\Program Files\hipfire\hipfire.exe"),
-            Some(r"C:\My Models\eg2 text\"),
-            Some(11500),
-        )
-        .unwrap();
-        assert_eq!(
-            command,
-            r#""C:\Program Files\hipfire\hipfire.exe" serve --light --detach --model "C:\My Models\eg2 text\\" 11500"#
-        );
-    }
-
-    #[test]
-    fn logon_command_without_options_is_a_bare_light_serve() {
-        let command = logon_command(Path::new(r"C:\hipfire\hipfire.exe"), None, None).unwrap();
-        assert_eq!(command, r"C:\hipfire\hipfire.exe serve --light --detach");
-    }
-
-    #[test]
-    fn a_model_with_a_double_quote_is_refused() {
-        assert!(logon_command(Path::new("hipfire.exe"), Some("a\"b"), None).is_err());
     }
 }
