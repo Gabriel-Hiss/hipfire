@@ -42,6 +42,7 @@ const DIGIT_GROUPS_RIGHT_PATTERN: &str = r"\d{1,3}(?=(?:\d{3})*\b)";
 const DIGIT_RUN_PATTERN: &str = r"\d+\b";
 
 /// Bookkeeping for the emulated `\s+(?!\S)` alternative.
+#[derive(Clone)]
 struct WsTail {
     /// Capture index of the plain `\s+` alternative.
     group: usize,
@@ -66,6 +67,7 @@ struct WsTail {
 /// handed back and matching resumes from it. (The `\s+` match is greedy, so
 /// the following char is by construction non-`\s`.) Whitespace identity is
 /// always the regex's own `\s`, never `char::is_whitespace`.
+#[derive(Clone)]
 struct PretokSplitter {
     re: Regex,
     ws_tail: Option<WsTail>,
@@ -216,6 +218,7 @@ impl PretokSplitter {
 
 /// Ordered chain of `Split` stages (HF `Sequence`); each stage re-splits the
 /// pieces of the previous one. Never empty. Compiled once per tokenizer.
+#[derive(Clone)]
 struct Gpt2Pretokenizer {
     splitters: Vec<PretokSplitter>,
 }
@@ -505,6 +508,9 @@ impl From<serde_json::Error> for TokenizerError {
     }
 }
 
+/// `Clone` copies the whole vocabulary and merge table (tens of ms for a
+/// 262K vocabulary), still far cheaper than parsing `tokenizer.json` again.
+#[derive(Clone)]
 pub struct Tokenizer {
     /// Token ID → string
     vocab: Vec<String>,
