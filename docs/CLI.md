@@ -358,13 +358,16 @@ hipfire embed <model> --image chart.png "the caption" --json
 The same surface is exposed over HTTP as `POST /v1/embeddings` (OpenAI-shaped;
 the `embedding` array is the flat `n_tokens × dim` matrix and each data object
 carries `n_tokens`, with an optional `"kind": "query" | "document"`). `input`
-takes a string, a one-element list, the object form (`{text, image_base64}`, or
-`{text, images_base64: […]}` for several — the same spelling the JSONL `embed`
-verb takes), or the typed content array
-(`[{"content": [{"type": "text", "text": …}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,…"}}]}]`)
-— one content object per request, text parts concatenated in order, image
-parts decoded at the route. A bare content-part array without the
-`{"content": …}` wrapper is refused with the wrapper it should have used.
+takes one input or a list of them (the OpenAI batch form: `data[i]` answers
+entry `i`; a multi-slot serve encodes the entries together, and any failing
+entry fails the request, named by its index). One input is a string, the
+object form (`{text, image_base64}`, or `{text, images_base64: […]}` for
+several — the same spelling the JSONL `embed` verb takes), or a typed content
+object
+(`{"content": [{"type": "text", "text": …}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,…"}}]}`)
+— text parts concatenated in order, image parts decoded at the route. A bare
+content-part array without the `{"content": …}` wrapper is refused with the
+wrapper it should have used.
 Interleave media by putting one `<|image|>` marker per image in the text
 (arch 18); a text with no marker gets its image runs appended before EOS, and
 a marker count that disagrees with the image count is refused. Audio takes the
