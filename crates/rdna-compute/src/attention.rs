@@ -3572,15 +3572,60 @@ impl Gpu {
         valid_start: usize,
         valid_end: usize,
     ) -> HipResult<()> {
+        self.attention_rows_softmax(
+            "attention_rows_softmax_f16",
+            scores,
+            out_f16,
+            rows,
+            n,
+            valid_start,
+            valid_end,
+        )
+    }
+
+    /// [`Gpu::attention_rows_softmax_f16`] with a BF16 output (round to
+    /// nearest even, as `convert_f32_to_bf16`), for the BF16 eager attention.
+    pub fn attention_rows_softmax_bf16(
+        &mut self,
+        scores: &GpuTensor,
+        out_bf16: &GpuTensor,
+        rows: usize,
+        n: usize,
+        valid_start: usize,
+        valid_end: usize,
+    ) -> HipResult<()> {
+        self.attention_rows_softmax(
+            "attention_rows_softmax_bf16",
+            scores,
+            out_bf16,
+            rows,
+            n,
+            valid_start,
+            valid_end,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_rows_softmax(
+        &mut self,
+        entry: &'static str,
+        scores: &GpuTensor,
+        out: &GpuTensor,
+        rows: usize,
+        n: usize,
+        valid_start: usize,
+        valid_end: usize,
+    ) -> HipResult<()> {
         self.bind_thread()?;
+        // Both entries come from one translation unit: one module, one hipcc run.
         self.ensure_kernel(
-            "attention_rows_softmax_f16",
+            "attention_rows_softmax",
             kernels::ATTENTION_ROWS_SOFTMAX_SRC,
-            "attention_rows_softmax_f16",
+            entry,
         )?;
-        let func = &self.functions["attention_rows_softmax_f16"];
+        let func = &self.functions[entry];
         let mut sp = scores.buf.as_ptr();
-        let mut op = out_f16.buf.as_ptr();
+        let mut op = out.buf.as_ptr();
         let mut vs = valid_start as i32;
         let mut ve = valid_end as i32;
         let mut ni = n as i32;
@@ -3598,12 +3643,7 @@ impl Gpu {
         let block = 256u32.min((n as u32).max(1).next_power_of_two());
         let shared_mem = block * 4;
         let bytes = crate::profile::elementwise1_bytes(rows * n);
-        let timer = crate::profile::begin_timer(
-            &self.hip,
-            "attention",
-            "attention_rows_softmax_f16",
-            bytes,
-        );
+        let timer = crate::profile::begin_timer(&self.hip, "attention", entry, bytes);
         let result = unsafe {
             self.hip.launch_kernel(
                 func,

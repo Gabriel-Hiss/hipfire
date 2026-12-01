@@ -1644,6 +1644,49 @@ pub(crate) fn mq6_x4_tile_selected(
     (tile[0] != 12 || (twin && n % 192 == 0)).then_some(tile)
 }
 
+/// Operand type of one LDS WMMA GEMM launch.
+#[derive(Clone, Copy)]
+enum LdsOperand {
+    F16,
+    Bf16,
+}
+
+/// The BF16 twin of the shipped LDS WMMA source, built from that source's
+/// text rather than kept as a second copy: the element type becomes the raw
+/// BF16 bits the gfx11 BF16 WMMA takes (`short`, as in
+/// `hyper_read_up_wmma.gfx1151.hip`), the instruction becomes
+/// `wmma_f32_16x16x16_bf16_w32`, and every entry gains a `_bf16` suffix so it
+/// can sit in one process beside its F16 original. The fused-epilogue
+/// instantiations are dropped: their F16 output store has no BF16 meaning
+/// and no BF16 caller names one. Every substitution must match, so an edit to
+/// the source that moves one fails at first use, not as wrong numbers.
+static LDS256_BF16_SRC: LazyLock<String> = LazyLock::new(|| {
+    const EPI: &str = "// --- Fused-epilogue instantiations";
+    let base = kernels::GEMM_F16_X_F16_WMMA_LDS256_SRC;
+    let cut = base
+        .find(EPI)
+        .unwrap_or_else(|| panic!("LDS256_BF16_SRC: no `{EPI}` in the LDS source"));
+    let mut src = base[..cut].to_owned();
+    for (from, to) in [
+        (
+            "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(",
+            "__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(",
+        ),
+        (
+            "extern \"C\" __global__ void NAME(",
+            "extern \"C\" __global__ void NAME##_bf16(",
+        ),
+        ("_Float16", "short"),
+    ] {
+        assert!(
+            src.contains(from),
+            "LDS256_BF16_SRC: no `{from}` in the LDS source"
+        );
+        src = src.replace(from, to);
+    }
+    src
+});
+
 pub(crate) fn lds256_tile_source_selected(
     is_gfx1151: bool,
     entry: &str,
@@ -31782,6 +31825,96 @@ impl Gpu {
         lda: usize,
         ldx: usize,
     ) -> HipResult<()> {
+        self.wmma_lds_tiled_ld(
+            LdsOperand::F16,
+            a_f16,
+            x_f16,
+            y_f32,
+            bias_f32,
+            m,
+            k,
+            batch_size,
+            tile,
+            lda,
+            ldx,
+        )
+    }
+
+    /// [`Gpu::gemm_f16_x_f16_wmma_lds_tiled_ld`] with BF16 operands: `A` and
+    /// `X` are BF16, accumulation and `Y` F32. Same tiles, same staging, same
+    /// K order; only the WMMA instruction differs (`wmma_f32_16x16x16_bf16`,
+    /// the same rate as F16 on RDNA3). gfx11 only, and only the tiles
+    /// [`Gpu::lds_bf16_tile`] accepts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_x_bf16_wmma_lds_tiled_ld(
+        &mut self,
+        a_bf16: &GpuTensor,
+        x_bf16: &GpuTensor,
+        y_f32: &GpuTensor,
+        bias_f32: Option<&GpuTensor>,
+        m: usize,
+        k: usize,
+        batch_size: usize,
+        tile: LdsTile,
+        lda: usize,
+        ldx: usize,
+    ) -> HipResult<()> {
+        if !self.arch_caps.has_wmma_w32() {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "gemm_bf16_x_bf16_wmma_lds_tiled_ld: BF16 LDS WMMA is gfx11-only (arch {})",
+                    self.arch
+                ),
+            ));
+        }
+        assert!(
+            a_bf16.dtype == DType::BF16 && x_bf16.dtype == DType::BF16,
+            "gemm_bf16_x_bf16_wmma_lds_tiled_ld: A and X must be BF16"
+        );
+        assert!(
+            Self::lds_bf16_tile(tile),
+            "gemm_bf16_x_bf16_wmma_lds_tiled_ld: no BF16 kernel for {}",
+            tile.entry()
+        );
+        self.wmma_lds_tiled_ld(
+            LdsOperand::Bf16,
+            a_bf16,
+            x_bf16,
+            y_f32,
+            bias_f32,
+            m,
+            k,
+            batch_size,
+            tile,
+            lda,
+            ldx,
+        )
+    }
+
+    /// Whether the BF16 twin module defines `tile`: every tile of the shipped
+    /// LDS source. #774's 64×64 and 160×64 tiles exist only in its Qwen4 copy,
+    /// which the twin is not built from.
+    pub fn lds_bf16_tile(tile: LdsTile) -> bool {
+        Self::LDS_TILE_VARIANTS.contains(&tile)
+            && !matches!((tile.bm, tile.bn), (64, 64) | (160, 64))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wmma_lds_tiled_ld(
+        &mut self,
+        operand: LdsOperand,
+        a: &GpuTensor,
+        x: &GpuTensor,
+        y_f32: &GpuTensor,
+        bias_f32: Option<&GpuTensor>,
+        m: usize,
+        k: usize,
+        batch_size: usize,
+        tile: LdsTile,
+        lda: usize,
+        ldx: usize,
+    ) -> HipResult<()> {
         // `pipe` selects a different entry point, not a different launch
         // geometry, so it is folded into `entry()` and nothing here reads it.
         let LdsTile {
@@ -31814,8 +31947,8 @@ impl Gpu {
         }
         Self::check_lds_pitch(
             "gemm_f16_x_f16_wmma_lds_tiled_ld",
-            a_f16,
-            x_f16,
+            a,
+            x,
             m,
             k,
             batch_size,
@@ -31823,14 +31956,23 @@ impl Gpu {
             ldx,
         );
         let _ = ks;
-        let entry = tile.entry();
+        let (entry, (module, source)) = match operand {
+            LdsOperand::F16 => {
+                let entry = tile.entry();
+                let module = self.lds256_tile_module(&entry);
+                (entry, module)
+            }
+            LdsOperand::Bf16 => (
+                format!("{}_bf16", tile.entry()),
+                ("gemm_wmma_lds256_bf16", LDS256_BF16_SRC.as_str()),
+            ),
+        };
         // One wave per wm×wn output patch, 32 threads each.
         let threads = ((bm / wm) * (bn / wn) * 32) as u32;
         self.bind_thread()?;
-        let (module, source) = self.lds256_tile_module(&entry);
         self.ensure_kernel(module, source, &entry)?;
-        let ap = a_f16.buf.as_ptr();
-        let xp = x_f16.buf.as_ptr();
+        let ap = a.buf.as_ptr();
+        let xp = x.buf.as_ptr();
         let yp = y_f32.buf.as_ptr();
         let bp = bias_f32.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         let mut mi = m as i32;
@@ -32072,6 +32214,49 @@ impl Gpu {
         let tile = Self::lds_pipe_gate(&arch, Self::lds_tile_for(&arch, m, batch_size, cu));
         self.gemm_f16_x_f16_wmma_lds_tiled_ld(
             a_f16, x_f16, y_f32, bias_f32, m, k, batch_size, tile, lda, ldx,
+        )
+    }
+
+    /// [`Gpu::gemm_f16_x_f16_wmma_lds_auto`] with BF16 operands (see
+    /// [`Gpu::gemm_bf16_x_bf16_wmma_lds_tiled_ld`]). The per-arch tile choice
+    /// only returns tiles of the shipped LDS source, all of which have a BF16
+    /// twin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_x_bf16_wmma_lds_auto(
+        &mut self,
+        a_bf16: &GpuTensor,
+        x_bf16: &GpuTensor,
+        y_f32: &GpuTensor,
+        bias_f32: Option<&GpuTensor>,
+        m: usize,
+        k: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        self.gemm_bf16_x_bf16_wmma_lds_auto_ld(
+            a_bf16, x_bf16, y_f32, bias_f32, m, k, batch_size, k, k,
+        )
+    }
+
+    /// [`Gpu::gemm_bf16_x_bf16_wmma_lds_auto`] with an explicit row pitch per
+    /// input operand, as [`Gpu::gemm_f16_x_f16_wmma_lds_auto_ld`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_x_bf16_wmma_lds_auto_ld(
+        &mut self,
+        a_bf16: &GpuTensor,
+        x_bf16: &GpuTensor,
+        y_f32: &GpuTensor,
+        bias_f32: Option<&GpuTensor>,
+        m: usize,
+        k: usize,
+        batch_size: usize,
+        lda: usize,
+        ldx: usize,
+    ) -> HipResult<()> {
+        let cu = self.cu_count_or_default();
+        let arch = self.arch.clone();
+        let tile = Self::lds_pipe_gate(&arch, Self::lds_tile_for(&arch, m, batch_size, cu));
+        self.gemm_bf16_x_bf16_wmma_lds_tiled_ld(
+            a_bf16, x_bf16, y_f32, bias_f32, m, k, batch_size, tile, lda, ldx,
         )
     }
 

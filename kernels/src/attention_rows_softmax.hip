@@ -5,8 +5,8 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-// Masked row softmax with an f16 output, for the encoder's eager attention
-// (arch 17).
+// Masked row softmax with a half-precision output, for the encoders' eager
+// attention (arch 17, arch 18).
 //
 // Two jobs at once, both of which `softmax_f32` cannot do:
 //   1. MASK. Only columns in `[row_start[r], row_end[r])` are attended; the
@@ -18,16 +18,40 @@
 //      span; a batched caller (several sequences padded into one row block)
 //      would extend this to per-row bounds, which is a two-line change to the
 //      two reads below.
-//   2. WRITE f16 directly. The eager attention's second GEMM takes P as f16,
-//      so `softmax_f32` + a separate `cast_f32_to_f16` over the n x n matrix
-//      was two passes over 100 MB per head per layer. This is one.
+//   2. WRITE the second GEMM's operand directly. The eager attention's second
+//      GEMM takes P as f16 (or bf16 on the BF16 route), so `softmax_f32` + a
+//      separate cast over the n x n matrix was two passes over 100 MB per head
+//      per layer. This is one.
 //
 // Grid: [rows], block 256, dynamic LDS = block * 4 (two tree reductions,
 // max then sum, same shape as `softmax_f32`). An empty valid range
 // (valid_end <= valid_start) writes zeros rather than NaN.
-extern "C" __global__ void attention_rows_softmax_f16(
+
+__device__ __forceinline__ void rows_softmax_store(__half* p, float v) {
+    *p = __float2half(v);
+}
+
+// Round to nearest even, NaN to a quiet NaN of the same sign: the rule of
+// `convert_f32_to_bf16.hip`, so P rounds exactly like the GEMM's other
+// operand.
+__device__ __forceinline__ void rows_softmax_store(unsigned short* p, float v) {
+    const unsigned int bits = __float_as_uint(v);
+    unsigned int top;
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        top = ((bits >> 16) & 0x8000u) | 0x7fc0u;
+    } else {
+        const unsigned int lsb = (bits >> 16) & 1u;
+        const unsigned int lower = bits & 0xffffu;
+        top = bits >> 16;
+        if ((lower >> 15) && ((lower & 0x7fffu) != 0u || lsb)) top += 1u;
+    }
+    *p = (unsigned short)top;
+}
+
+template <typename T>
+__device__ __forceinline__ void rows_softmax(
     const float* __restrict__ scores,   // [rows, n] f32
-    __half* __restrict__ out,           // [rows, n] f16
+    T* __restrict__ out,                // [rows, n] f16 or bf16 bits
     int valid_start,
     int valid_end,
     int n
@@ -41,10 +65,10 @@ extern "C" __global__ void attention_rows_softmax_f16(
     int ke = valid_end;
     if (ks < 0) ks = 0;
     if (ke > n) ke = n;
-    __half* outp = out + (size_t)row * (size_t)n;
+    T* outp = out + (size_t)row * (size_t)n;
 
     if (ke <= ks) {
-        for (int i = tid; i < n; i += nthr) outp[i] = __float2half(0.0f);
+        for (int i = tid; i < n; i += nthr) rows_softmax_store(&outp[i], 0.0f);
         return;
     }
 
@@ -73,6 +97,20 @@ extern "C" __global__ void attention_rows_softmax_f16(
     const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
     for (int i = tid; i < n; i += nthr) {
         const float p = (i >= ks && i < ke) ? expf(rowp[i] - mx) * inv : 0.0f;
-        outp[i] = __float2half(p);
+        rows_softmax_store(&outp[i], p);
     }
+}
+
+extern "C" __global__ void attention_rows_softmax_f16(
+    const float* __restrict__ scores, __half* __restrict__ out,
+    int valid_start, int valid_end, int n
+) {
+    rows_softmax(scores, out, valid_start, valid_end, n);
+}
+
+extern "C" __global__ void attention_rows_softmax_bf16(
+    const float* __restrict__ scores, unsigned short* __restrict__ out,
+    int valid_start, int valid_end, int n
+) {
+    rows_softmax(scores, out, valid_start, valid_end, n);
 }
