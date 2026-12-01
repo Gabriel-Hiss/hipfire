@@ -89,6 +89,7 @@ mod process_init;
 mod request_guards;
 mod slots;
 mod vision_ladder;
+mod vram_system;
 mod weight_host_tenant;
 use vision_ladder::{apply_vision_mode_gate, resolve_vision_ladder};
 #[cfg(test)]
@@ -4862,6 +4863,16 @@ fn main() {
                     kv_warning_json,
                     kv_mode_json,
                 );
+                // Free VRAM with every process counted (`vram_free_mb` is this
+                // process's view on Windows); null where unavailable.
+                let system_free_json = serde_json::to_string(&vram_system::free_mb(
+                    &gpu.hip,
+                    gpu.device_id,
+                    vram_total,
+                ))
+                .expect("vram_free_system_mb serializable");
+                diag_line.pop();
+                diag_line.push_str(&format!(r#","vram_free_system_mb":{system_free_json}}}"#));
                 // Windows only: which amdhip64*.dll actually loaded (System32's
                 // driver copy can shadow an SDK's) and the raw runtime/driver
                 // version ints. null when unavailable. Same splice as

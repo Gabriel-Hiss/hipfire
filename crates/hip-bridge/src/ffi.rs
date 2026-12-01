@@ -790,6 +790,9 @@ pub struct HipRuntime {
         Option<unsafe extern "C" fn(HipStream, *mut c_void, u32, c_uint, u32) -> u32>,
     fn_device_synchronize: unsafe extern "C" fn() -> u32,
     fn_get_device_properties: unsafe extern "C" fn(*mut u8, c_int) -> u32,
+    /// `hipGetDevicePropertiesR0600` (ROCm 6+): the struct that carries the
+    /// Windows adapter LUID. The legacy symbol above fills the older layout.
+    fn_get_device_properties_r0600: Option<unsafe extern "C" fn(*mut u8, c_int) -> u32>,
     fn_get_device_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> u32,
     fn_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> u32,
     /// `gridDim.y`/`gridDim.z` ceiling (`u32::MAX` = unguarded, the default).
@@ -1666,6 +1669,14 @@ impl HipRuntime {
                 load_fn!(
                     lib,
                     "hipGetDeviceProperties",
+                    unsafe extern "C" fn(*mut u8, c_int) -> u32
+                )
+            },
+            // SAFETY: resolve one HIP symbol from the live `Library`; pointer stays valid while `_lib` owns the mapping.
+            fn_get_device_properties_r0600: unsafe {
+                load_optional_fn!(
+                    lib,
+                    "hipGetDevicePropertiesR0600",
                     unsafe extern "C" fn(*mut u8, c_int) -> u32
                 )
             },
@@ -4109,6 +4120,24 @@ impl HipRuntime {
         };
         self.check(code, "hipDeviceGetAttribute")?;
         Ok(value as i32)
+    }
+
+    /// The device's adapter LUID on Windows (`hipDeviceProp_tR0600::luid`:
+    /// 8 bytes after `name[256]` and the 16-byte UUID), the identity Windows
+    /// performance counters and DXGI name the adapter by. `None` when the
+    /// runtime has no R0600 query or the query fails.
+    pub fn device_luid(&self, device_id: i32) -> Option<[u8; 8]> {
+        const LUID_OFFSET: usize = 256 + 16;
+        let query = self.fn_get_device_properties_r0600?;
+        // hipDeviceProp_tR0600 is about 1.5 KB; 4 KB leaves room for growth.
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: HIP runtime symbol is live from HipRuntime::load; the
+        // out-param is a local buffer larger than the struct it fills.
+        let code = unsafe { query(buf.as_mut_ptr(), device_id as c_int) };
+        if code != 0 {
+            return None;
+        }
+        buf[LUID_OFFSET..LUID_OFFSET + 8].try_into().ok()
     }
 
     /// Get VRAM info: (free_bytes, total_bytes).
