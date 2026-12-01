@@ -9,6 +9,9 @@ build = "build.rs"
 name = "hipfire"
 path = "src/main.rs"
 
+[[bin]]
+name = "hipfire-autostart"
+path = "src/bin/hipfire_autostart.rs"
 
 [dependencies]
 anyhow.workspace = true

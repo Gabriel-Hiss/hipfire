@@ -1662,12 +1662,17 @@ pub(crate) fn detach_serve(paths: &Paths, args: &ServeArgs, host: &str, port: u1
 /// jobs), and `CreateProcess` hands it every inheritable handle — including
 /// the pipe a caller reads our stdout from, so `hipfire serve -d | tail` would
 /// wait for the server to exit.
+///
+/// The serve gets a console of its own without a window (`CREATE_NO_WINDOW`),
+/// not none at all (`DETACHED_PROCESS`): the daemon and the compilers it runs
+/// are console programs, and a console program started by a process without
+/// a console opens a new console window, one per light-serve daemon start.
 #[cfg(windows)]
-mod windows_detach {
+pub(crate) mod windows_detach {
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command};
 
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
@@ -1684,7 +1689,12 @@ mod windows_detach {
         fn SetHandleInformation(handle: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
     }
 
-    pub(super) fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    /// Stop this process's standard handles from being inherited by any child
+    /// it starts from now on. A child given `Stdio::inherit` still gets them:
+    /// std duplicates an inheritable copy for that child alone. What this
+    /// stops is the pipe a caller reads us through leaking into every later
+    /// child as an extra handle, and from there into a serve that outlives us.
+    pub(crate) fn keep_std_handles_private() {
         for which in STD_HANDLES {
             // SAFETY: GetStdHandle has no preconditions; a null or invalid
             // handle makes SetHandleInformation fail, which is ignored (the
@@ -1696,7 +1706,11 @@ mod windows_detach {
                 }
             }
         }
-        let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    }
+
+    pub(super) fn spawn(command: &mut Command) -> std::io::Result<Child> {
+        keep_std_handles_private();
+        let base = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
         match command
             .creation_flags(base | CREATE_BREAKAWAY_FROM_JOB)
             .spawn()

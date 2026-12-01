@@ -38,8 +38,9 @@ if (-not [System.IO.Path]::IsPathRooted($OutputDir)) { $OutputDir = Join-Path $R
 
 # Payload name -> source path. Binaries come from the build output, licenses from the repo root.
 $sources = @{
-    'hipfire.exe' = Join-Path $ReleaseDir 'hipfire.exe'
-    'daemon.exe'  = Join-Path $ReleaseDir 'daemon.exe'
+    'hipfire.exe'           = Join-Path $ReleaseDir 'hipfire.exe'
+    'hipfire-autostart.exe' = Join-Path $ReleaseDir 'hipfire-autostart.exe'
+    'daemon.exe'            = Join-Path $ReleaseDir 'daemon.exe'
 }
 foreach ($name in 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT', 'NOTICE') {
     $sources[$name] = Join-Path $RepoRoot $name

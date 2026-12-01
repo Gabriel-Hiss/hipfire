@@ -149,7 +149,7 @@ environment variable.
 
 | Flag | Effect |
 |---|---|
-| `-d` / `--detach` / `--background` | Fork detached child; log → `~/.hipfire/serve.log` |
+| `-d` / `--detach` / `--background` | Fork detached child; log → `~/.hipfire/serve.log`. On Windows the child runs on a console without a window, so the daemon (and the compilers it runs) open no window either |
 | `--model <m>` | Model tag/path to pre-warm for this process (same as the positional model) |
 | `--api-key-file <absolute-path>` | Protected printable-ASCII bearer file; overrides `serve.api_key_file` for this process |
 | `--no-prewarm` | Bind first and load on the first request instead of pre-warming |
@@ -370,13 +370,17 @@ the main serve holds a chat model:
   serve, starts it, and writes the per-user `Run` registry value
   `hipfire-serve`, which starts it again at every logon. It listens on the
   main `serve.port` + 1 unless `--port` says otherwise.
+- The logon entry runs `hipfire-autostart.exe`, a GUI-subsystem launcher
+  built beside `hipfire.exe`, which runs `hipfire.exe autostart start`
+  without a window; a console program in the `Run` key would open a
+  terminal window at every logon.
 - The background serve has its own hipfire home, `<HIPFIRE_HOME>/autostart`:
   its own `config.toml`, `serve.pid` and `serve.log`, and copies of
-  `hipfire.exe` and the daemon in `bin/`, so a rebuild never finds them
-  locked. Run `enable` again after a rebuild to update the copies. Models
-  come from the main install's models directory. Set its options with
-  `HIPFIRE_HOME=<HIPFIRE_HOME>/autostart hipfire config set …`, for example
-  `vision.mode off` for a text-only embeddings model.
+  `hipfire.exe`, `hipfire-autostart.exe` and the daemon in `bin/`, so a
+  rebuild never finds them locked. Run `enable` again after a rebuild to
+  update the copies. Models come from the main install's models directory.
+  Set its options with `HIPFIRE_HOME=<HIPFIRE_HOME>/autostart hipfire config
+  set …`, for example `vision.mode off` for a text-only embeddings model.
 - Its daemon reserves the GPU in a lock directory of its own, so it runs
   while the main install's daemon holds the card, and the other way round.
   Both then hold VRAM at once; the background daemon stops after
@@ -384,6 +388,9 @@ the main serve holds a chat model:
 - `hipfire autostart start` / `stop` start and stop the background serve,
   `status` prints the logon entry and whether it runs, and `disable` removes
   the entry and stops it.
+- Task Manager's Startup apps can switch the entry off while leaving it in
+  `Run`; it then never starts. `status` reports that, and `enable` switches
+  it back on.
 
 ### `GET /health`
 

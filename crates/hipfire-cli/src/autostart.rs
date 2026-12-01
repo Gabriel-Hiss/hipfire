@@ -15,7 +15,8 @@
 //! while that one holds it.
 //!
 //! The logon entry is a value under the per-user `Run` key (no administrator
-//! rights) that runs `<home>\autostart\bin\hipfire.exe autostart start`.
+//! rights) that runs `<home>\autostart\bin\hipfire-autostart.exe`, a GUI
+//! program that runs `hipfire.exe autostart start` without opening a window.
 
 use crate::Paths;
 use anyhow::Result;
@@ -78,6 +79,11 @@ mod windows {
 
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "hipfire-serve";
+    /// Where Task Manager's "Startup apps" (and Settings > Apps > Startup)
+    /// record a user's on/off switch for a `Run` value. The `Run` value stays
+    /// when the switch is off, so an entry can look enabled and never start.
+    const APPROVED_KEY: &str =
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
     pub(super) fn run(paths: &Paths, action: AutostartAction) -> Result<()> {
         let background = background_paths(paths);
@@ -89,10 +95,18 @@ mod windows {
                     .with_context(|| format!("creating {}", bin.display()))?;
                 let executable =
                     std::env::current_exe().context("locating this hipfire executable")?;
+                let launcher = executable.with_file_name("hipfire-autostart.exe");
+                if !launcher.is_file() {
+                    bail!(
+                        "{} is missing; build it with `cargo build --release -p hipfire-cli`",
+                        launcher.display()
+                    );
+                }
                 let daemon = crate::find_daemon(paths).ok_or_else(|| {
                     anyhow!("no daemon binary for this install; build it or set HIPFIRE_DAEMON_BIN")
                 })?;
                 install_binary(&executable, &bin.join("hipfire.exe"))?;
+                install_binary(&launcher, &bin.join("hipfire-autostart.exe"))?;
                 install_binary(&daemon, &bin.join("daemon.exe"))?;
                 let port = match port {
                     Some(port) => port,
@@ -102,16 +116,20 @@ mod windows {
                 if let Some(model) = model {
                     crate::set_global_config(&background, "serve.default_model", &model)?;
                 }
-                let command = format!("\"{}\" autostart start", bin.join("hipfire.exe").display());
+                let command = format!("\"{}\"", bin.join("hipfire-autostart.exe").display());
                 reg(&[
                     "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &command, "/f",
                 ])?;
+                // Enabling also turns the Startup-apps switch back on: a value
+                // left at "disabled" would keep the new entry from running.
+                clear_startup_switch()?;
                 println!("hipfire autostart enabled: at logon, {command}");
                 start(&background)
             }
             AutostartAction::Disable => {
                 if registered()?.is_some() {
                     reg(&["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])?;
+                    clear_startup_switch()?;
                     println!("hipfire autostart disabled");
                 } else {
                     println!("hipfire autostart is not enabled");
@@ -127,6 +145,11 @@ mod windows {
             }
             AutostartAction::Status => {
                 match registered()? {
+                    Some(command) if startup_switched_off()? => println!(
+                        "hipfire autostart registered but switched off in Windows Startup apps, \
+                         so it does not run at logon ({command}); `hipfire autostart enable` \
+                         switches it back on"
+                    ),
                     Some(command) => println!("hipfire autostart enabled: at logon, {command}"),
                     None => println!("hipfire autostart is not enabled"),
                 }
@@ -213,8 +236,13 @@ mod windows {
     }
 
     /// Run `executable args` as the background serve's hipfire: its home, the
-    /// main install's models, and a GPU lock directory of its own.
+    /// main install's models, and a GPU lock directory of its own. The serve
+    /// this starts outlives us, so our own standard handles are made
+    /// non-inheritable first: otherwise a pipe our caller reads
+    /// (`hipfire autostart enable | tail`) reaches the serve as an extra
+    /// inherited handle and the reader never sees end of file.
     fn background_hipfire(executable: &Path, background: &Paths, args: &[&str]) -> Result<()> {
+        crate::serve::windows_detach::keep_std_handles_private();
         let status = Command::new(executable)
             .args(args)
             .env("HIPFIRE_HOME", &background.root)
@@ -246,6 +274,37 @@ mod windows {
             let data = rest.trim_start().strip_prefix("REG_SZ")?;
             Some(data.trim().to_owned())
         }))
+    }
+
+    /// Whether the Startup-apps switch for our `Run` value is off. Windows
+    /// stores it as a REG_BINARY whose first byte is even when on (02, 06)
+    /// and odd when off (03, 07); no value means on.
+    fn startup_switched_off() -> Result<bool> {
+        let output = Command::new("reg")
+            .args(["query", APPROVED_KEY, "/v", RUN_VALUE])
+            .output()
+            .context("running reg.exe")?;
+        if !output.status.success() {
+            return Ok(false);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .find_map(|line| {
+                let rest = line.trim_start().strip_prefix(RUN_VALUE)?;
+                let data = rest.trim_start().strip_prefix("REG_BINARY")?.trim();
+                u8::from_str_radix(data.get(..2)?, 16).ok()
+            })
+            .is_some_and(|first| first & 1 == 1))
+    }
+
+    /// Drop the Startup-apps switch for our `Run` value, which Windows reads
+    /// as on. A missing value is already that.
+    fn clear_startup_switch() -> Result<()> {
+        if startup_switched_off()? {
+            reg(&["delete", APPROVED_KEY, "/v", RUN_VALUE, "/f"])?;
+        }
+        Ok(())
     }
 
     fn reg(args: &[&str]) -> Result<()> {
