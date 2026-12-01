@@ -8,13 +8,14 @@
 //! Gemma-4 vision tower streams from the `.vl` sidecar through the same
 //! decode/upload gates ([`crate::vision::VisionTower::load`]).
 //!
-//! Layout on the GPU (the qwen35-embed contract):
+//! Layout on the GPU:
 //!
-//! - **Projection weights f16** `[out, in]` row-major — the WMMA GEMM's
-//!   weight operand. The checkpoint ships BF16; every raw or compressed
-//!   source decodes through the same host-f32 step, so an `.hfq` of any
-//!   tier serves the identical f16 GEMM path as the dir (an `.hfq` saves
-//!   disk, not VRAM).
+//! - **Projection weights** `[out, in]` row-major — the GEMM's weight
+//!   operand. A raw BF16 tensor (the checkpoint dir, a `bf16` raw pack)
+//!   uploads as stored, BF16, with no host conversion: the model is defined
+//!   in BF16 and its card rules out F16. Any other container (F16, F32, the
+//!   quantized `.hfq` tiers) decodes through the host-f32 step to f16, the
+//!   qwen35-embed contract.
 //! - **Norm vectors f32**, used DIRECTLY — this family's RMSNorm has no
 //!   zero-centered `+1` (HF `EmbeddingGemma2RMSNorm` multiplies by
 //!   `self.weight` as stored), so unlike the qwen35-embed loader nothing is
@@ -22,18 +23,20 @@
 //!   ones vector is uploaded per distinct head_dim.
 //! - **`layer_scalar` f32 [1]** per layer (a checkpoint buffer, not a
 //!   constant — applied to the whole residual stream at each layer's end).
-//! - **PLE**: `ple.per_layer_model_projection` f16 `[layers·ple, hidden]`,
-//!   `ple.per_layer_projection_norm` f32 `[ple]`; per-layer block
-//!   `ple_block.*` (gate/projection f16, post-norm f32).
-//! - **Embedding table host f32** `[vocab, hidden]` (~537 MB at
-//!   262 144×512): gathered per encode, spliced never (text-only).
-//! - **`embedding_projection` f16** `[768, hidden]` — the trunk's own head.
+//! - **PLE**: `ple.per_layer_model_projection` `[layers·ple, hidden]` (a
+//!   projection weight), `ple.per_layer_projection_norm` f32 `[ple]`;
+//!   per-layer block `ple_block.*` (gate/projection weights, post-norm f32).
+//! - **Embedding table on the GPU** `[vocab, hidden]`: BF16 as stored for a
+//!   raw BF16 checkpoint (268 MB at 262 144×512), else f32 (537 MB);
+//!   gathered per encode on the device, so no host copy stays resident.
+//! - **`embedding_projection`** `[768, hidden]` (a projection weight) — the
+//!   trunk's own head.
 
 use crate::config::{EmbedConfig, LayerType};
 use crate::names::{self, TensorBytes};
 use half::f16;
 use hipfire_runtime::loader_api::ModelSource;
-use rdna_compute::{Gpu, GpuTensor};
+use rdna_compute::{DType, Gpu, GpuTensor};
 
 pub struct LayerWeights {
     pub input_ln: GpuTensor, // f32 [hidden]
@@ -43,33 +46,42 @@ pub struct LayerWeights {
     /// The layer's output scalar (host f32 — one value, applied via
     /// `scale_f32`; a whole GPU tensor would be pure overhead).
     pub layer_scalar: f32,
-    pub q_proj: GpuTensor, // f16 [heads*hd, hidden]
-    pub k_proj: GpuTensor, // f16 [kv*hd, hidden]
+    pub q_proj: GpuTensor, // bf16 or f16 [heads*hd, hidden]
+    pub k_proj: GpuTensor, // [kv*hd, hidden]
     pub v_proj: GpuTensor,
-    pub o_proj: GpuTensor, // f16 [hidden, heads*hd]
+    pub o_proj: GpuTensor, // [hidden, heads*hd]
     pub q_norm: GpuTensor, // f32 [hd]
     pub k_norm: GpuTensor, // f32 [hd]
     /// Ones f32 [hd] — v_norm is scale-less.
     pub v_ones: GpuTensor,
-    pub gate_proj: GpuTensor, // f16 [intermediate, hidden]
+    pub gate_proj: GpuTensor, // [intermediate, hidden]
     pub up_proj: GpuTensor,
-    pub down_proj: GpuTensor,     // f16 [hidden, intermediate]
-    pub ple_gate: GpuTensor,      // f16 [ple, hidden]
-    pub ple_proj: GpuTensor,      // f16 [hidden, ple]
+    pub down_proj: GpuTensor,     // [hidden, intermediate]
+    pub ple_gate: GpuTensor,      // [ple, hidden]
+    pub ple_proj: GpuTensor,      // [hidden, ple]
     pub ple_post_norm: GpuTensor, // f32 [hidden]
 }
 
 pub struct EmbedWeights {
-    /// Host embedding table `[vocab, hidden]` f32 (gathered per encode).
-    pub embed_table: Vec<f32>,
+    /// Embedding table `[vocab, hidden]` on the GPU, BF16 for a raw BF16
+    /// checkpoint and f32 otherwise (gathered per encode).
+    pub embed_table: GpuTensor,
     pub layers: Vec<LayerWeights>,
     pub final_norm: GpuTensor, // f32 [hidden]
-    /// Model-level PLE projection `[layers*ple, hidden]` f16.
+    /// Model-level PLE projection `[layers*ple, hidden]`.
     pub ple_projection: GpuTensor,
     /// PLE slice norm f32 `[ple]`.
     pub ple_norm: GpuTensor,
-    /// Final head `[embedding_dim, hidden]` f16.
+    /// Final head `[embedding_dim, hidden]`.
     pub embedding_projection: GpuTensor,
+}
+
+/// Refuse any id past the table: the gather kernel would read beyond it.
+fn check_token_ids(ids: &[u32], vocab: usize) -> Result<(), String> {
+    match ids.iter().find(|&&id| id as usize >= vocab) {
+        Some(id) => Err(format!("token id {id} out of embedding range")),
+        None => Ok(()),
+    }
 }
 
 // ─── dtype decode (same two-convention contract as qwen35-embed) ────────────
@@ -83,12 +95,12 @@ pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
 }
 
 /// Elements per parallel conversion task. Tensors smaller than one task
-/// convert in a single one; the 537 MB embedding table splits into ~2000.
+/// convert in a single one; a 537 MB f32 embedding table splits into ~2000.
 const DECODE_CHUNK_ELEMS: usize = 1 << 16;
 
 /// Map the first `n` little-endian `W`-byte elements of `bytes` through `f`
 /// on the rayon pool. The output is written in place rather than zero-filled
-/// first, so the page faults of a fresh allocation (the 537 MB embedding
+/// first, so the page faults of a fresh allocation (a 537 MB f32 embedding
 /// table) spread over the pool too. The pool's threads are created once per
 /// process; a thread per tensor cost ~1300 thread starts per load.
 /// The caller has checked `bytes.len() >= n * W`.
@@ -230,7 +242,9 @@ pub(crate) fn upload_f32_slice(gpu: &mut Gpu, v: &[f32], name: &str) -> Result<G
         .map_err(|e| format!("embeddinggemma2: upload `{name}`: {e:?}"))
 }
 
-fn upload_lin_f16(
+/// A projection matrix `[rows, cols]` as the GEMM's weight operand: a raw
+/// BF16 tensor uploads as stored (BF16), anything else decodes to f16.
+fn upload_lin(
     gpu: &mut Gpu,
     src: &ModelSource,
     name: &str,
@@ -238,6 +252,22 @@ fn upload_lin_f16(
     cols: usize,
 ) -> Result<GpuTensor, String> {
     let t = names::read(src, name)?;
+    if t.quant_type == 0xFF && t.dtype == "BF16" {
+        let n = rows * cols;
+        if t.numel() != n || t.bytes.len() < n * 2 {
+            return Err(format!(
+                "embeddinggemma2: tensor `{name}` has {} elems ({} bytes), expected {rows}×{cols}",
+                t.numel(),
+                t.bytes.len()
+            ));
+        }
+        let mut tensor = gpu
+            .upload_raw(&t.bytes[..n * 2], &[rows, cols])
+            .map_err(|e| format!("embeddinggemma2: upload `{name}`: {e:?}"))?;
+        tensor.dtype = DType::BF16;
+        names::release(src, name);
+        return Ok(tensor);
+    }
     let words = decode_f16(&t, name)?;
     names::release(src, name);
     if words.len() != rows * cols {
@@ -319,16 +349,36 @@ pub fn load_weights(
     let h = cfg.hidden_size;
     let inter = cfg.intermediate_size;
 
+    let n_embed = cfg.vocab_size * h;
     let t = names::read(src, "embed_tokens.weight")?;
-    let embed_table = decode_f32(&t, "embed_tokens.weight")?;
+    // On the GPU, gathered per encode. A raw BF16 table (268 MB at
+    // 262 144×512) uploads as stored; anything else decodes to f32 first.
+    let embed_table = if t.quant_type == 0xFF && t.dtype == "BF16" {
+        if t.numel() != n_embed || t.bytes.len() < n_embed * 2 {
+            return Err(format!(
+                "embeddinggemma2: embed_tokens is {} elems, expected {}×{h}",
+                t.numel(),
+                cfg.vocab_size
+            ));
+        }
+        let mut table = gpu
+            .upload_raw(&t.bytes[..n_embed * 2], &[cfg.vocab_size, h])
+            .map_err(|e| format!("embeddinggemma2: upload embed_tokens: {e:?}"))?;
+        table.dtype = DType::BF16;
+        table
+    } else {
+        let table = decode_f32(&t, "embed_tokens.weight")?;
+        if table.len() != n_embed {
+            return Err(format!(
+                "embeddinggemma2: embed_tokens is {} elems, expected {}×{h}",
+                table.len(),
+                cfg.vocab_size
+            ));
+        }
+        gpu.upload_f32(&table, &[cfg.vocab_size, h])
+            .map_err(|e| format!("embeddinggemma2: upload embed_tokens: {e:?}"))?
+    };
     names::release(src, "embed_tokens.weight");
-    if embed_table.len() != cfg.vocab_size * h {
-        return Err(format!(
-            "embeddinggemma2: embed_tokens is {} elems, expected {}×{h}",
-            embed_table.len(),
-            cfg.vocab_size
-        ));
-    }
     drop(t);
 
     let mut layers = Vec::with_capacity(cfg.num_layers);
@@ -369,17 +419,17 @@ pub fn load_weights(
                 }
                 v[0]
             },
-            q_proj: upload_lin_f16(gpu, src, &format!("{p}.self_attn.q_proj.weight"), qd, h)?,
-            k_proj: upload_lin_f16(gpu, src, &format!("{p}.self_attn.k_proj.weight"), kvd, h)?,
-            v_proj: upload_lin_f16(gpu, src, &format!("{p}.self_attn.v_proj.weight"), kvd, h)?,
-            o_proj: upload_lin_f16(gpu, src, &format!("{p}.self_attn.o_proj.weight"), h, qd)?,
+            q_proj: upload_lin(gpu, src, &format!("{p}.self_attn.q_proj.weight"), qd, h)?,
+            k_proj: upload_lin(gpu, src, &format!("{p}.self_attn.k_proj.weight"), kvd, h)?,
+            v_proj: upload_lin(gpu, src, &format!("{p}.self_attn.v_proj.weight"), kvd, h)?,
+            o_proj: upload_lin(gpu, src, &format!("{p}.self_attn.o_proj.weight"), h, qd)?,
             q_norm: upload_vec_f32(gpu, src, &format!("{p}.self_attn.q_norm.weight"), hd)?,
             k_norm: upload_vec_f32(gpu, src, &format!("{p}.self_attn.k_norm.weight"), hd)?,
             v_ones: upload_ones(gpu, hd)?,
-            gate_proj: upload_lin_f16(gpu, src, &format!("{p}.mlp.gate_proj.weight"), inter, h)?,
-            up_proj: upload_lin_f16(gpu, src, &format!("{p}.mlp.up_proj.weight"), inter, h)?,
-            down_proj: upload_lin_f16(gpu, src, &format!("{p}.mlp.down_proj.weight"), h, inter)?,
-            ple_gate: upload_lin_f16(
+            gate_proj: upload_lin(gpu, src, &format!("{p}.mlp.gate_proj.weight"), inter, h)?,
+            up_proj: upload_lin(gpu, src, &format!("{p}.mlp.up_proj.weight"), inter, h)?,
+            down_proj: upload_lin(gpu, src, &format!("{p}.mlp.down_proj.weight"), h, inter)?,
+            ple_gate: upload_lin(
                 gpu,
                 src,
                 &format!("{p}.ple_block.per_layer_input_gate.weight"),
@@ -389,7 +439,7 @@ pub fn load_weights(
             // HF: Linear(ple_dim -> hidden), i.e. [hidden, ple_dim]. Equal
             // widths on this release (512/512); a future checkpoint with a
             // narrower PLE must fail here rather than mis-read.
-            ple_proj: upload_lin_f16(
+            ple_proj: upload_lin(
                 gpu,
                 src,
                 &format!("{p}.ple_block.per_layer_projection.weight"),
@@ -406,7 +456,7 @@ pub fn load_weights(
     }
 
     let final_norm = upload_vec_f32(gpu, src, "norm.weight", h)?;
-    let ple_projection = upload_lin_f16(
+    let ple_projection = upload_lin(
         gpu,
         src,
         "ple.per_layer_model_projection.weight",
@@ -419,7 +469,7 @@ pub fn load_weights(
         "ple.per_layer_projection_norm.weight",
         cfg.ple_dim,
     )?;
-    let embedding_projection = upload_lin_f16(
+    let embedding_projection = upload_lin(
         gpu,
         src,
         "embedding_projection.weight",
@@ -438,16 +488,23 @@ pub fn load_weights(
 }
 
 impl EmbedWeights {
-    /// Free every GPU allocation. The embedding table is host memory.
+    /// Whether the projection weights are BF16 (a raw BF16 checkpoint), which
+    /// puts the whole encoder on the BF16 operand route.
+    pub fn is_bf16(&self) -> bool {
+        self.embedding_projection.dtype == DType::BF16
+    }
+
+    /// Free every GPU allocation.
     pub fn free_gpu(self, gpu: &mut Gpu) {
         let EmbedWeights {
-            embed_table: _,
+            embed_table,
             layers,
             final_norm,
             ple_projection,
             ple_norm,
             embedding_projection,
         } = self;
+        let _ = gpu.free_tensor(embed_table);
         for l in layers {
             for t in [
                 l.input_ln,
@@ -477,24 +534,35 @@ impl EmbedWeights {
         let _ = gpu.free_tensor(embedding_projection);
     }
 
-    /// Gather `ids` rows of the host embedding table into `out`
-    /// (row-major `[ids.len(), hidden]`).
-    pub fn gather_hidden(
+    /// Gather the table rows of `ids` into `out` (f32 `[ids.len(), hidden]`)
+    /// on the GPU. Every id is checked against `vocab` first: the kernel
+    /// reads whatever row it is given.
+    pub fn gather_rows(
         &self,
+        gpu: &mut Gpu,
         ids: &[u32],
+        out: &GpuTensor,
+        vocab: usize,
         hidden: usize,
-        out: &mut Vec<f32>,
     ) -> Result<(), String> {
-        out.clear();
-        out.reserve(ids.len() * hidden);
-        for &id in ids {
-            let row = id as usize * hidden;
-            if row + hidden > self.embed_table.len() {
-                return Err(format!("token id {id} out of embedding range"));
-            }
-            out.extend_from_slice(&self.embed_table[row..row + hidden]);
+        check_token_ids(ids, vocab)?;
+        if ids.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let bytes: Vec<u8> = ids
+            .iter()
+            .flat_map(|id| (*id as i32).to_ne_bytes())
+            .collect();
+        let id_buf = gpu
+            .upload_raw(&bytes, &[ids.len()])
+            .map_err(|e| format!("embeddinggemma2: upload token ids: {e:?}"))?;
+        let result = if self.embed_table.dtype == DType::BF16 {
+            gpu.embedding_lookup_bf16_batched(&self.embed_table, out, &id_buf, ids.len(), hidden)
+        } else {
+            gpu.embedding_lookup_f32_batched(&self.embed_table, out, &id_buf, ids.len(), hidden)
+        };
+        let _ = gpu.free_tensor(id_buf);
+        result.map_err(|e| format!("embeddinggemma2: embedding gather: {e:?}"))
     }
 
     /// `true` when the checkpoint carries the model-level PLE tensors
@@ -578,19 +646,10 @@ mod tests {
     }
 
     #[test]
-    fn gather_hidden_refuses_out_of_range() {
-        let null = || rdna_compute::GpuTensor::null_for_test();
-        let w = EmbedWeights {
-            embed_table: vec![0.0f32; 6 * 2],
-            layers: Vec::new(),
-            final_norm: null(),
-            ple_projection: null(),
-            ple_norm: null(),
-            embedding_projection: null(),
-        };
-        let mut out = Vec::new();
-        assert!(w.gather_hidden(&[5], 2, &mut out).is_ok());
-        assert_eq!(out.len(), 2);
-        assert!(w.gather_hidden(&[6], 2, &mut out).is_err());
+    fn token_ids_past_the_vocabulary_are_refused() {
+        assert!(check_token_ids(&[0, 5], 6).is_ok());
+        assert!(check_token_ids(&[5, 6], 6)
+            .unwrap_err()
+            .contains("token id 6"));
     }
 }

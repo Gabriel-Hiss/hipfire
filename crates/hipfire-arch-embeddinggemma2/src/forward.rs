@@ -28,8 +28,11 @@
 //! rows where no window can bite, and it takes the scale explicitly (1.0)
 //! — the Q-tiled encoder kernel bakes in 1/√d and cannot serve this arch.
 //!
-//! Weights are f16 GEMM operands, activations and norms f32 — the
-//! qwen35-embed numerics contract.
+//! Activations and norms are f32. The projections are GEMMs whose operand
+//! type follows the weights: a BF16 checkpoint keeps BF16 weights and rounds
+//! each GEMM's activation operand to BF16 (attention included), as the model
+//! card requires ("Do not use float16": the activation range exceeds f16);
+//! F16 and quantized weights take the qwen35-embed f16 contract.
 
 use crate::config::EmbedConfig;
 use crate::weights::EmbedWeights;
@@ -91,17 +94,31 @@ fn attention_lds_tile(cands: &[LdsTile], m: usize, batch: usize) -> Option<LdsTi
         .find(|t| t.bm <= m && t.bn <= batch && Gpu::LDS_TILE_VARIANTS.contains(t))
 }
 
-/// Small scratch wrapper: alloc/upload/free + the f16 GEMM dispatch (the
+/// Small scratch wrapper: alloc/upload/free + the GEMM dispatch (the
 /// qwen35-embed `Enc`, minus that arch's GDN hooks). `pub(crate)` so the
 /// vision tower ([`crate::vision`]) drives the same GEMM dispatch and
 /// attention decomposition rather than a second copy of either.
 pub(crate) struct Enc<'a> {
     gpu: &'a mut Gpu,
+    /// Eager-attention operands (Q, K, P, V) in BF16 instead of F16: set for
+    /// a BF16 text backbone, so its attention rounds like its projections.
+    bf16_attention: bool,
 }
 
 impl<'a> Enc<'a> {
     pub(crate) fn new(gpu: &'a mut Gpu) -> Self {
-        Self { gpu }
+        Self {
+            gpu,
+            bf16_attention: false,
+        }
+    }
+
+    /// [`Enc::new`] with the eager attention in BF16 when `bf16` is set.
+    pub(crate) fn with_bf16_attention(gpu: &'a mut Gpu, bf16: bool) -> Self {
+        Self {
+            gpu,
+            bf16_attention: bf16,
+        }
     }
 
     /// The raw device handle, for the audio tower's own JIT kernels (clip
@@ -129,9 +146,10 @@ impl<'a> Enc<'a> {
             .map_err(|e| format!("embeddinggemma2: free: {e:?}"))
     }
 
-    /// `y[n, out] = x[n, k] · w_f16[out, k]ᵀ` — X operand f32 (mb8) or f16
-    /// (LDS-tiled), weight always f16. Same dispatch contract as the
-    /// qwen35-embed encoder; `HIPFIRE_EMBED_GEMM=f32` keeps f32 activations.
+    /// `y[n, out] = x[n, k] · w[out, k]ᵀ`, x and y f32. The weight's dtype
+    /// picks the route: F16 weights take the qwen35-embed contract (X cast to
+    /// f16 for the LDS-tiled GEMM, f32 into mb8), BF16 weights the BF16 one
+    /// ([`Enc::gemm_bf16`]). `HIPFIRE_EMBED_GEMM=f32` keeps f32 activations.
     pub(crate) fn gemm(
         &mut self,
         w: &GpuTensor,
@@ -144,6 +162,9 @@ impl<'a> Enc<'a> {
             return Err(format!(
                 "embeddinggemma2: GEMM k={k} is not a multiple of 16"
             ));
+        }
+        if w.dtype == DType::BF16 {
+            return self.gemm_bf16(w, x, out, k, n);
         }
         let y = self.alloc(n * out)?;
         let wmma = self.gpu.arch_caps.has_wmma_w32() || self.gpu.arch_caps.has_wmma_w32_gfx12();
@@ -174,6 +195,39 @@ impl<'a> Enc<'a> {
         Ok(y)
     }
 
+    /// The BF16 route: X rounded to BF16 (nearest even) into the LDS-tiled
+    /// BF16 WMMA GEMM on gfx11, f32 accumulation. Shapes that tile does not
+    /// take, other archs, and `HIPFIRE_EMBED_GEMM=f32` run the exact
+    /// BF16-weight × f32-activation kernels instead, which round nothing.
+    fn gemm_bf16(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        out: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<GpuTensor, String> {
+        let y = self.alloc(n * out)?;
+        let tiled =
+            self.gpu.arch_caps.has_wmma_w32() && k % 64 == 0 && out >= 256 && !embed_gemm_f32();
+        let r = if tiled {
+            let xb = self.cast_bf16(x, n * k)?;
+            let r = self
+                .gpu
+                .gemm_bf16_x_bf16_wmma_lds_auto(w, &xb, &y, None, out, k, n);
+            self.free(xb)?;
+            r
+        } else if n == 1 {
+            self.gpu.gemv_bf16_xf32(w, x, &y, out, k)
+        } else {
+            self.gpu.gemm_bf16_xf32_multirow(w, x, &y, out, k, n)
+        };
+        r.map_err(|e| format!("embeddinggemma2: gemm (bf16): {e:?}"))?;
+        Ok(y)
+    }
+
+    /// The eager attention's GEMMs: `a` and `x` are both F16 or both BF16
+    /// (see [`Enc::cast_operand`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gemm_ld(
         &mut self,
@@ -192,6 +246,20 @@ impl<'a> Enc<'a> {
         } else {
             attention_pv_tiles()
         };
+        if a.dtype == DType::BF16 {
+            let bf16_cands: Vec<LdsTile> = cands
+                .into_iter()
+                .filter(|t| Gpu::lds_bf16_tile(*t))
+                .collect();
+            if let Some(tile) = attention_lds_tile(&bf16_cands, m, batch) {
+                return self.gpu.gemm_bf16_x_bf16_wmma_lds_tiled_ld(
+                    a, x, y, None, m, k, batch, tile, lda, ldx,
+                );
+            }
+            return self
+                .gpu
+                .gemm_bf16_x_bf16_wmma_lds_auto_ld(a, x, y, None, m, k, batch, lda, ldx);
+        }
         if let Some(tile) = attention_lds_tile(&cands, m, batch) {
             return self
                 .gpu
@@ -211,10 +279,26 @@ impl<'a> Enc<'a> {
             .map_err(|e| format!("embeddinggemma2: alloc: {e:?}"))
     }
 
-    pub(crate) fn alloc_f16(&mut self, n: usize) -> Result<GpuTensor, String> {
+    /// A half-precision buffer of `n` elements in the attention's operand
+    /// type (BF16 or F16).
+    pub(crate) fn alloc_operand(&mut self, n: usize) -> Result<GpuTensor, String> {
+        let dtype = if self.bf16_attention {
+            DType::BF16
+        } else {
+            DType::F16
+        };
         self.gpu
-            .alloc_tensor(&[n], DType::F16)
-            .map_err(|e| format!("embeddinggemma2: alloc f16: {e:?}"))
+            .alloc_tensor(&[n], dtype)
+            .map_err(|e| format!("embeddinggemma2: alloc {dtype:?}: {e:?}"))
+    }
+
+    /// `x` (f32) rounded to the attention's operand type.
+    pub(crate) fn cast_operand(&mut self, x: &GpuTensor, n: usize) -> Result<GpuTensor, String> {
+        if self.bf16_attention {
+            self.cast_bf16(x, n)
+        } else {
+            self.cast_f16(x, n)
+        }
     }
 
     pub(crate) fn cast_f16(&mut self, x: &GpuTensor, n: usize) -> Result<GpuTensor, String> {
@@ -225,6 +309,18 @@ impl<'a> Enc<'a> {
         self.gpu
             .cast_f32_to_f16(x, &dst)
             .map_err(|e| format!("embeddinggemma2: cast f16: {e:?}"))?;
+        Ok(dst)
+    }
+
+    /// `x` (f32) rounded to BF16, nearest even.
+    pub(crate) fn cast_bf16(&mut self, x: &GpuTensor, n: usize) -> Result<GpuTensor, String> {
+        let dst = self
+            .gpu
+            .alloc_tensor(&[n], DType::BF16)
+            .map_err(|e| format!("embeddinggemma2: alloc bf16: {e:?}"))?;
+        self.gpu
+            .convert_f32_to_bf16(x, &dst, n)
+            .map_err(|e| format!("embeddinggemma2: cast bf16: {e:?}"))?;
         Ok(dst)
     }
 
@@ -445,17 +541,16 @@ fn segment_layout(inputs: &[EncodeInput<'_>]) -> Result<Vec<EncodeSegment>, Stri
     Ok(segs)
 }
 
-/// Write one media span's projected rows over its placeholder rows.
-///
-/// `rows` is the already-gathered, already-scaled `[seg.rows, hidden]` block;
-/// `n` is the input's real row count. The span must fit inside the real rows
-/// and carry exactly `len × hidden` finite floats.
-fn splice_media(
-    rows: &mut [f32],
+/// Where one media span's projected rows go: the element offset of its first
+/// placeholder row inside the segment's `[seg.rows, hidden]` block of
+/// `block_elems` elements. `n` is the input's real row count. The span must
+/// fit inside the real rows and carry exactly `len × hidden` finite floats.
+fn media_offset(
     media: &MediaRows<'_>,
     hidden: usize,
     n: usize,
-) -> Result<(), String> {
+    block_elems: usize,
+) -> Result<usize, String> {
     if hidden == 0 || media.rows.len() % hidden != 0 {
         return Err(format!(
             "embeddinggemma2: media rows are {} floats, not a whole number of {hidden}-wide \
@@ -474,7 +569,7 @@ fn splice_media(
             media.start_row + len
         ));
     }
-    if rows.len() < (media.start_row + len) * hidden {
+    if block_elems < (media.start_row + len) * hidden {
         return Err(format!(
             "embeddinggemma2: media span [{}, {}) does not fit the gathered block",
             media.start_row,
@@ -486,9 +581,7 @@ fn splice_media(
             "embeddinggemma2: media rows contain a non-finite value at element {bad}"
         ));
     }
-    let start = media.start_row * hidden;
-    rows[start..start + media.rows.len()].copy_from_slice(media.rows);
-    Ok(())
+    Ok(media.start_row * hidden)
 }
 
 /// Rows the encoder actually runs: ≥ 256 sequences are padded up to a
@@ -598,27 +691,38 @@ fn encode_hidden_segments(
     let eps = cfg.rms_norm_eps;
     let inter = cfg.intermediate_size;
 
-    // ── prologue: host gather (× embed scale), one upload ──────────────
+    // ── prologue: device gather (× embed scale) ────────────────────────
+    // The table stays on the GPU; each segment's real rows are gathered into
+    // its block, padding rows stay zero, then the whole block is scaled.
     let scale = cfg.embed_scale();
-    let mut host_hidden: Vec<f32> = Vec::with_capacity(n * h);
+    let mut e = Enc::with_bf16_attention(gpu, w.is_bf16());
+    let hidden = e
+        .gpu
+        .zeros(&[n * h], DType::F32)
+        .map_err(|err| format!("embeddinggemma2: alloc hidden: {err:?}"))?;
     for (input, seg) in inputs.iter().zip(segs) {
-        let mut rows: Vec<f32> = Vec::new();
-        w.gather_hidden(input.ids, h, &mut rows)?;
-        rows.resize(seg.rows * h, 0.0);
-        for v in rows.iter_mut() {
-            *v *= scale;
-        }
-        // Media rows are written over the placeholder rows AFTER the
-        // embedding scale: HF replaces already-scaled embedding rows with
-        // the projectors' output, which is not scaled (masked_scatter on
-        // `inputs_embeds`).
-        for media in input.media {
-            splice_media(&mut rows, media, h, input.ids.len())?;
-        }
-        host_hidden.extend_from_slice(&rows);
+        let rows = hidden.sub_offset(seg.row_offset * h, input.ids.len() * h);
+        w.gather_rows(&mut *e.gpu, input.ids, &rows, cfg.vocab_size, h)?;
     }
-    let mut e = Enc::new(gpu);
-    let hidden = e.upload(&host_hidden, n * h)?;
+    e.gpu
+        .scale_f32(&hidden, scale)
+        .map_err(|err| format!("embeddinggemma2: embed scale: {err:?}"))?;
+    // Media rows are written over the placeholder rows AFTER the embedding
+    // scale: HF replaces already-scaled embedding rows with the projectors'
+    // output, which is not scaled (masked_scatter on `inputs_embeds`).
+    for (input, seg) in inputs.iter().zip(segs) {
+        for media in input.media {
+            let start = media_offset(media, h, input.ids.len(), seg.rows * h)?;
+            let dst = hidden.sub_offset(seg.row_offset * h + start, media.rows.len());
+            let bytes = unsafe {
+                std::slice::from_raw_parts(media.rows.as_ptr().cast::<u8>(), media.rows.len() * 4)
+            };
+            e.gpu
+                .hip
+                .memcpy_htod(&dst.buf, bytes)
+                .map_err(|err| format!("embeddinggemma2: media upload: {err:?}"))?;
+        }
+    }
     trace(&mut e, || "embed (×√512)".into(), &hidden, n * h)?;
 
     // Positions: one per row, restarting per segment — padding rows continue
@@ -888,7 +992,9 @@ fn embed_attn_naive() -> bool {
 
 /// The eager decomposition (see [`attention`]). Layout identical to the
 /// qwen35-embed encoder: per-head `sub_offset` views with row pitch, V
-/// transposed once per head for the second GEMM's A operand.
+/// transposed once per head for the second GEMM's A operand. Q, K, P and V
+/// go into the GEMMs in the encoder's operand type (F16, or BF16 for a BF16
+/// backbone); S, the mask and the softmax stay f32.
 #[allow(clippy::too_many_arguments)]
 fn attention_gemm(
     e: &mut Enc<'_>,
@@ -905,20 +1011,21 @@ fn attention_gemm(
     kvd: usize,
     window: Option<usize>,
 ) -> Result<(), String> {
-    let q16 = e.cast_f16(q, n * qd)?;
-    let k16 = e.cast_f16(k, n * kvd)?;
+    let q_op = e.cast_operand(q, n * qd)?;
+    let k_op = e.cast_operand(k, n * kvd)?;
     let s = e.alloc_shaped(&[n, n], DType::F32)?;
-    let p16 = e.alloc_f16(n * n)?;
+    let p = e.alloc_operand(n * n)?;
     let vh = e.alloc(n * hd)?;
     let vht = e.alloc(hd * n)?;
-    let vht16 = e.alloc_f16(hd * n)?;
+    let vht_op = e.alloc_operand(hd * n)?;
     let o = e.alloc(n * hd)?;
+    let bf16 = p.dtype == DType::BF16;
 
     let mut result = Ok(());
     for h in 0..heads {
         let kh = h / rep;
-        let q_h = q16.sub_offset(h * hd, (n - 1) * qd + hd);
-        let k_h = k16.sub_offset(kh * hd, (n - 1) * kvd + hd);
+        let q_h = q_op.sub_offset(h * hd, (n - 1) * qd + hd);
+        let k_h = k_op.sub_offset(kh * hd, (n - 1) * kvd + hd);
         let step = (|| -> Result<(), String> {
             // S = Q_h · K_hᵀ   ([n, hd] · [hd, n] -> [n, n]) — no 1/√d fold.
             e.gemm_ld(&k_h, &q_h, &s, n, hd, n, kvd, qd, true)
@@ -929,9 +1036,12 @@ fn attention_gemm(
                     .map_err(|err| format!("attn band mask (head {h}): {err:?}"))?;
             }
             // Softmax over [0, n_valid): padding keys contribute nothing.
-            e.gpu
-                .attention_rows_softmax_f16(&s, &p16, n, n, 0, n_valid)
-                .map_err(|err| format!("attn softmax (head {h}): {err:?}"))?;
+            if bf16 {
+                e.gpu.attention_rows_softmax_bf16(&s, &p, n, n, 0, n_valid)
+            } else {
+                e.gpu.attention_rows_softmax_f16(&s, &p, n, n, 0, n_valid)
+            }
+            .map_err(|err| format!("attn softmax (head {h}): {err:?}"))?;
             let v_h = v.sub_offset(kh * hd, (n - 1) * kvd + hd);
             e.gpu
                 .copy_rows_strided_f32(&v_h, &vh, n, hd, kvd, hd, 0, None)
@@ -939,11 +1049,14 @@ fn attention_gemm(
             e.gpu
                 .transpose_f32(&vh, &vht, n, hd)
                 .map_err(|err| format!("attn V transpose (head {h}): {err:?}"))?;
-            e.gpu
-                .cast_f32_to_f16(&vht, &vht16)
-                .map_err(|err| format!("attn V cast (head {h}): {err:?}"))?;
+            if bf16 {
+                e.gpu.convert_f32_to_bf16(&vht, &vht_op, hd * n)
+            } else {
+                e.gpu.cast_f32_to_f16(&vht, &vht_op)
+            }
+            .map_err(|err| format!("attn V cast (head {h}): {err:?}"))?;
             // O_h = P · V_h
-            e.gemm_ld(&vht16, &p16, &o, hd, n, n, n, n, false)
+            e.gemm_ld(&vht_op, &p, &o, hd, n, n, n, n, false)
                 .map_err(|err| format!("attn PV (head {h}): {err:?}"))?;
             e.gpu
                 .copy_rows_strided_f32(&o, ctx, n, hd, hd, qd, h * hd, None)
@@ -956,7 +1069,7 @@ fn attention_gemm(
         }
     }
 
-    for t in [q16, k16, s, p16, vh, vht, vht16, o] {
+    for t in [q_op, k_op, s, p, vh, vht, vht_op, o] {
         e.free(t)?;
     }
     result
@@ -964,7 +1077,7 @@ fn attention_gemm(
 
 #[cfg(test)]
 mod tests {
-    use super::{padded_rows, segment_layout, splice_media, EncodeInput, MediaRows};
+    use super::{media_offset, padded_rows, segment_layout, EncodeInput, MediaRows};
 
     fn input(len: usize) -> Vec<u32> {
         vec![0; len]
@@ -1009,27 +1122,23 @@ mod tests {
     }
 
     #[test]
-    fn a_media_span_overwrites_its_placeholder_rows() {
-        // 4 rows of 2, span = rows 1..3 → those two rows are replaced, the
-        // others are untouched.
-        let mut rows = vec![9.0f32; 4 * 2];
+    fn a_media_span_lands_on_its_placeholder_rows() {
+        // 4 rows of 2, span = rows 1..3 → elements 2..6.
         let media = MediaRows {
             start_row: 1,
             rows: &[1.0, 2.0, 3.0, 4.0],
         };
-        splice_media(&mut rows, &media, 2, 4).expect("splice");
-        assert_eq!(rows, vec![9.0, 9.0, 1.0, 2.0, 3.0, 4.0, 9.0, 9.0]);
+        assert_eq!(media_offset(&media, 2, 4, 8), Ok(2));
     }
 
     #[test]
     fn a_media_span_is_validated_before_it_is_written() {
-        let mut rows = vec![0.0f32; 4 * 2];
         // Ragged row count.
         let ragged = MediaRows {
             start_row: 0,
             rows: &[1.0, 2.0, 3.0],
         };
-        assert!(splice_media(&mut rows, &ragged, 2, 4)
+        assert!(media_offset(&ragged, 2, 4, 8)
             .unwrap_err()
             .contains("whole number"));
         // Past the end of the real rows.
@@ -1037,7 +1146,7 @@ mod tests {
             start_row: 3,
             rows: &[1.0, 2.0, 3.0, 4.0],
         };
-        assert!(splice_media(&mut rows, &over, 2, 4)
+        assert!(media_offset(&over, 2, 4, 8)
             .unwrap_err()
             .contains("past the input"));
         // Non-finite projected value.
@@ -1045,7 +1154,7 @@ mod tests {
             start_row: 0,
             rows: &[1.0, f32::NAN],
         };
-        assert!(splice_media(&mut rows, &nan, 2, 4)
+        assert!(media_offset(&nan, 2, 4, 8)
             .unwrap_err()
             .contains("non-finite"));
         // Empty span.
@@ -1053,7 +1162,7 @@ mod tests {
             start_row: 0,
             rows: &[],
         };
-        assert!(splice_media(&mut rows, &empty, 2, 4)
+        assert!(media_offset(&empty, 2, 4, 8)
             .unwrap_err()
             .contains("no rows"));
     }

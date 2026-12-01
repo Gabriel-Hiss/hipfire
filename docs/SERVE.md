@@ -349,8 +349,9 @@ process running while there is no work. Without it, serve starts the GPU
   the model the first request loads.
 - A request that loads a model (chat, embeddings, decide) starts the daemon
   and loads the model before answering. It costs the daemon start plus the
-  model load: 0.84 s median (0.79–0.95 s over eight runs) for EmbeddingGemma
-  2 text-only with warm kernels on gfx1100, Windows.
+  model load: 0.78 s median (0.74–0.81 s over five runs) for the
+  EmbeddingGemma 2 BF16 checkpoint, text-only, with warm kernels on gfx1100,
+  Windows.
 - After `serve.light_idle_seconds` (default 60; `--idle-timeout` overrides
   it, and `0` keeps the daemon once started) with no request and no request
   in flight, serve stops the daemon. Its exit frees every GPU allocation and
