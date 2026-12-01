@@ -1341,6 +1341,23 @@ pub static FIELDS: &[ConfigField] = &[
          --idle-timeout overrides it."
     ),
     field!(
+        "serve.light_keep_free_vram_mb",
+        "serve_light_keep_free_vram_mb",
+        Serve,
+        Process,
+        DefaultValue::Integer(0),
+        ValueRule::Integer {
+            min: 0,
+            max: 1048576
+        },
+        false,
+        false,
+        None,
+        "Light serve: keep an idle daemon (and its model in VRAM) past \
+         serve.light_idle_seconds while the GPU has at least this many MB free; below it, \
+         the idle daemon exits as usual. 0 = always exit when idle."
+    ),
+    field!(
         "serve.max_request_bytes",
         "max_request_bytes",
         Serve,

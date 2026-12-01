@@ -227,6 +227,22 @@ pub(crate) fn idle_daemon_expired(meta: &ServeMeta, idle_timeout: Duration) -> b
     meta.loading_model.is_none() && meta.last_activity.elapsed() >= idle_timeout
 }
 
+/// How often an idle light daemon kept for `serve.light_keep_free_vram_mb`
+/// is asked for the GPU's free VRAM.
+const LIGHT_VRAM_RECHECK: Duration = Duration::from_secs(5);
+
+/// The GPU's free VRAM in MB as the daemon reports it (`diag`), every
+/// process counted where the daemon can tell (`vram_free_system_mb`, Windows),
+/// else its HIP figure; `None` when it does not answer.
+fn daemon_free_vram_mb(engine: &Engine) -> Option<u64> {
+    let diag = engine
+        .request(&serde_json::json!({ "type": "diag" }))
+        .ok()?;
+    diag.get("vram_free_system_mb")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| diag.get("vram_free_mb")?.as_u64())
+}
+
 /// `serve.pid`: which process is serve and how to reach it.
 ///
 /// `token` is the `/health` instance token and is not a secret. `manage_token`
@@ -1939,6 +1955,12 @@ pub(crate) fn serve_foreground(
         None if light => config_u64(&global, "serve.light_idle_seconds")?,
         None => config_u64(&global, "serve.idle_timeout_seconds")?,
     });
+    // A light serve keeps its idle daemon while this much VRAM stays free.
+    let light_vram_floor_mb = if light {
+        config_u64(&global, "serve.light_keep_free_vram_mb")?
+    } else {
+        0
+    };
     let request_policy = RequestModelPolicy {
         allow_pull: config_bool(&global, "serve.allow_request_pull")?,
         allow_paths: config_bool(&global, "serve.allow_request_paths")?,
@@ -2130,9 +2152,14 @@ pub(crate) fn serve_foreground(
         }
     }
     if light {
+        let keep = if light_vram_floor_mb > 0 {
+            format!(" while less than {light_vram_floor_mb} MB of VRAM is free")
+        } else {
+            String::new()
+        };
         eprintln!(
             "[hipfire] light serve: the daemon starts on the first request and stops after {} s \
-             without one",
+             without one{keep}",
             idle_timeout.as_secs()
         );
     }
@@ -2176,6 +2203,7 @@ pub(crate) fn serve_foreground(
     }
     if !shared.idle_timeout.is_zero() {
         let shared = Arc::clone(&shared);
+        let mut next_vram_check = Instant::now();
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(1));
             let expired = {
@@ -2206,6 +2234,22 @@ pub(crate) fn serve_foreground(
                 continue;
             }
             if light {
+                if light_vram_floor_mb > 0 && runtime.engine.is_some() {
+                    let now = Instant::now();
+                    if now < next_vram_check {
+                        continue;
+                    }
+                    next_vram_check = now + LIGHT_VRAM_RECHECK;
+                    let free = runtime.engine.as_ref().and_then(daemon_free_vram_mb);
+                    if free.is_some_and(|free| free >= light_vram_floor_mb) {
+                        continue;
+                    }
+                    eprintln!(
+                        "[hipfire] light serve: {} MB of VRAM free, under \
+                         serve.light_keep_free_vram_mb = {light_vram_floor_mb}",
+                        free.map_or_else(|| "unknown".to_owned(), |free| free.to_string())
+                    );
+                }
                 runtime.stop_idle_engine(&shared.meta);
                 continue;
             }

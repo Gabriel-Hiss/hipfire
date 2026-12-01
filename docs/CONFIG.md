@@ -1680,6 +1680,7 @@ ranges are the schema's; every key also appears in the generated
 | `serve.ui` | `false` | bool; serve the embedded chat UI at `/ui` on the serve listener. |
 | `serve.light` | `false` | bool; light serve, same as `serve --light`: no daemon until the first request, and the daemon exits after `serve.light_idle_seconds` without requests, so an idle serve holds no GPU memory and no GPU lock. Implies `--no-prewarm`. See [SERVE.md](SERVE.md#light-serve---light). |
 | `serve.light_idle_seconds` | `60` | int 1–86400; seconds without requests before a light serve stops its daemon. `serve --idle-timeout` overrides it; `serve.idle_timeout_seconds` does not apply to a light serve. |
+| `serve.light_keep_free_vram_mb` | `0` | int 0–1048576; a light serve keeps an idle daemon, and its model in VRAM, past `serve.light_idle_seconds` while the GPU reports at least this many MB free (checked every 5 s once idle). Below it the idle daemon exits as usual. `0` always exits when idle. |
 | `serve.retry_enabled` | `false` | bool; server-owned single retry on typed transient daemon failures. |
 | `serve.retry_backoff_ms` | `50` | int 0–60000; backoff before that retry. |
 | `prompt.jinja_chat` | `true` | bool; render chat prompts through the model Jinja template (`HIPFIRE_JINJA_CHAT=0` selects the hand-rolled scaffold). |
@@ -2432,6 +2433,7 @@ misspelled key is unknown and fails the load with
 | `serve.idle_timeout_seconds` | `idle_timeout` | `HIPFIRE_IDLE_TIMEOUT` | stable |
 | `serve.light` | `serve_light` |  | stable |
 | `serve.light_idle_seconds` | `serve_light_idle_seconds` |  | stable |
+| `serve.light_keep_free_vram_mb` | `serve_light_keep_free_vram_mb` |  | stable |
 | `serve.local` | `local` | `HIPFIRE_LOCAL` | stable |
 | `serve.max_batch_tokens` | `max_batch_tokens` | `HIPFIRE_SERVE_MAX_BATCH_TOKENS` | experimental |
 | `serve.max_queue` | `serve_max_queue` | `HIPFIRE_SERVE_MAX_QUEUE` | stable |

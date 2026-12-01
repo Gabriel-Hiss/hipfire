@@ -357,6 +357,12 @@ process running while there is no work. Without it, serve starts the GPU
   in flight, serve stops the daemon. Its exit frees every GPU allocation and
   the GPU lock. The serve process stays at about 12 MB of RAM and no CPU
   (Windows, measured with the daemon stopped).
+- `serve.light_keep_free_vram_mb` (default `0`, off) keeps the idle daemon,
+  and its model in VRAM, while the GPU has at least that many MB free. Once
+  idle, serve asks the daemon every 5 s; when free VRAM drops under the
+  value, the daemon stops as above. Free VRAM counts every process: on
+  Windows the daemon reads the adapter's `GPU Adapter Memory` counter,
+  because HIP there reports only its own process.
 - While the daemon is stopped, other hipfire processes (`run`, `embed`,
   `bench`) can take the GPU. While it runs, they fail to reserve it, as
   they would against any serve.
