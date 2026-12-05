@@ -336,8 +336,6 @@ mod tests {
     use super::*;
     use crate::hipfire::ENV_LOCK;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(unix)]
     use std::{env, fs, path::Path, path::PathBuf};
 
     #[test]
@@ -398,12 +396,10 @@ mod tests {
     #[cfg(unix)]
     fn install_fake_cli(dir: &Path, body: &str) {
         let script = dir.join("hipfire");
-        fs::write(
+        crate::test_support::write_executable(
             &script,
-            format!("#!/bin/sh\n[ \"$1\" = pull ] || exit 1\n{body}\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\n[ \"$1\" = pull ] || exit 1\n{body}\n"),
+        );
         env::set_var("HIPFIRE_CLI_BIN", &script);
     }
 

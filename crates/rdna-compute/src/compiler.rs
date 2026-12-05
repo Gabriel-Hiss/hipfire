@@ -567,6 +567,19 @@ fn core_hipcc_flags(arch: &str) -> Vec<String> {
     ]
 }
 
+/// `HIPFIRE_GDN_PERSISTENT_STAGED` (developer, default on; exact `0` is the kill
+/// switch): on gfx12, `gated_delta_step_persistent256_body` (the GDN verify
+/// capture, its rollback and the capture lanes) stages a few-row block's q/k
+/// squares with the whole block and keeps the per-row Q8 boundary in F32
+/// (`kernels/src/tensor_ops.hip`, bit-identical). `0` compiles the `tensor_ops`
+/// and `gdn_lanes` modules with [`GDN_PERSISTENT_SERIAL_DEFINE`], which restores
+/// the previous body exactly (its own cache key).
+const GDN_PERSISTENT_STAGED_ENV: &str = "HIPFIRE_GDN_PERSISTENT_STAGED";
+const GDN_PERSISTENT_SERIAL_DEFINE: &str = "-DHIPFIRE_GDN_PERSISTENT_SERIAL=1";
+
+static GDN_PERSISTENT_SERIAL: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| !hipfire_config::developer_bool(GDN_PERSISTENT_STAGED_ENV, true));
+
 /// Compiles HIP kernel sources to code objects, with caching.
 ///
 /// Two-directory contract:
@@ -926,7 +939,7 @@ impl KernelCompiler {
         name: &str,
         gfx1151_cumode_modules: &HashSet<String>,
     ) -> Vec<String> {
-        if matches!(arch, "gfx1100" | "gfx1151" | "gfx1201")
+        let mut flags = if matches!(arch, "gfx1100" | "gfx1151" | "gfx1201")
             && matches!(
                 name,
                 "gdn_chunk_prep"
@@ -941,8 +954,7 @@ impl KernelCompiler {
                     | "gdn_chunk_scan_gfx1151"
                     | "gdn_chunk_prep_gfx11"
                     | "gdn_chunk_kkt_solve_gfx1100"
-            )
-        {
+            ) {
             let mut flags = vec!["-ffp-contract=off".to_owned()];
             if arch == "gfx1201" && name.starts_with("gdn_chunk_scan") {
                 flags.push("-mcumode".to_owned());
@@ -952,7 +964,16 @@ impl KernelCompiler {
             vec!["-mcumode".to_owned()]
         } else {
             Vec::new()
+        };
+        // The modules whose launched GDN kernels instantiate
+        // `gated_delta_step_persistent256_body` (capture, rollback, capture lanes).
+        if arch.starts_with("gfx12")
+            && matches!(name, "tensor_ops" | "gdn_lanes")
+            && *GDN_PERSISTENT_SERIAL
+        {
+            flags.push(GDN_PERSISTENT_SERIAL_DEFINE.to_owned());
         }
+        flags
     }
 
     fn module_flags(&self, name: &str) -> Vec<String> {
@@ -1085,6 +1106,32 @@ impl KernelCompiler {
     /// Resolves `gfx1151` CU-mode modules from the environment so the key
     /// matches what a runtime constructed with the same env would compute.
     pub fn packaging_hash_for(arch: &str, name: &str, source: &str, extra_flags: &str) -> String {
+        Self::cache_hash_for(arch, name, source, extra_flags, "")
+    }
+
+    /// Static [`Self::jit_cache_key`]: the hot-cache key a runtime on `arch`
+    /// with `extra_flags` and device-compiler identity `toolchain_id` (what
+    /// [`Self::local_toolchain_id`] returns, empty without a compiler) names
+    /// `{name}.{key}.hsaco` with. Needs no `KernelCompiler`, hipcc or GPU, and
+    /// resolves `gfx1151` CU-mode modules and the scheduler-profile override
+    /// from the environment like [`Self::packaging_hash_for`].
+    pub fn jit_cache_key_for(
+        arch: &str,
+        name: &str,
+        source: &str,
+        extra_flags: &str,
+        toolchain_id: &str,
+    ) -> String {
+        Self::cache_hash_for(arch, name, source, extra_flags, toolchain_id)
+    }
+
+    fn cache_hash_for(
+        arch: &str,
+        name: &str,
+        source: &str,
+        extra_flags: &str,
+        toolchain_id: &str,
+    ) -> String {
         let gfx1151_cumode_modules = if arch == "gfx1151" {
             hipfire_config::developer_var("HIPFIRE_GFX1151_CUMODE_MODULES")
                 .unwrap_or_default()
@@ -1107,7 +1154,7 @@ impl KernelCompiler {
             arch,
             extra_flags,
             &module_flags,
-            "",
+            toolchain_id,
             scheduler_profile,
             "hipcc",
             "",
@@ -1394,6 +1441,19 @@ impl KernelCompiler {
     /// toolchain identity folded into [`Self::jit_cache_key`].
     pub fn toolchain_id(&self) -> &str {
         &self.toolchain_id
+    }
+
+    /// The installed kernel pack (`kernels/compiled/<arch>`) this compiler
+    /// loads packaged objects from; `None` when no pack was found. Read-only:
+    /// the loaded objects are validated copies of this directory's files.
+    pub fn installed_pack_dir(&self) -> Option<&Path> {
+        self.cold_dir.as_deref()
+    }
+
+    /// The arch-keyed hot cache directory (`<cache root>/<arch>`) JIT-compiled
+    /// and seeded objects live in.
+    pub fn hot_cache_dir(&self) -> &Path {
+        &self.cache_dir
     }
 
     /// The target the compiler builds for (`gfx1201`, …).
@@ -1804,6 +1864,16 @@ impl KernelCompiler {
     }
 
     /// Core hipcc argv: `core_hipcc_flags`, then passthrough, then -o out src.
+    ///
+    /// A source in a directory also gets `-fmacro-prefix-map=<dir>/=`. Device
+    /// `assert` expands `__FILE__` into the object's rodata, and the source
+    /// lives in a per-host cache (a per-build `mktemp` tree in the pack
+    /// script), so without the map the same module's bytes depend on where it
+    /// compiled. With it the object names only `{stem}.hip`, a function of the
+    /// module key. It is argv, not recipe: no cache key or pack index changes,
+    /// and the only objects that change are those that expand `__FILE__`. An
+    /// `=` in the directory cannot be spelled in a prefix map, so such a
+    /// directory keeps the unmapped (path-dependent) bytes.
     fn direct_hipcc_args(
         arch: &str,
         src_path: &Path,
@@ -1812,9 +1882,14 @@ impl KernelCompiler {
     ) -> Vec<String> {
         let mut args = core_hipcc_flags(arch);
         args.extend(passthrough);
+        let src = src_path.to_str().unwrap();
+        let dir = &src[..src.len() - src_path.file_name().map_or(src.len(), |n| n.len())];
+        if !dir.is_empty() && !dir.contains('=') {
+            args.push(format!("-fmacro-prefix-map={dir}="));
+        }
         args.push("-o".into());
         args.push(obj_path.to_str().unwrap().into());
-        args.push(src_path.to_str().unwrap().into());
+        args.push(src.into());
         args
     }
 
@@ -2418,6 +2493,28 @@ mod tests {
         }
     }
 
+    /// Install `text` at `path` as an executable script, without this process
+    /// ever holding a write descriptor on it. A script written with `fs::write`
+    /// and then exec'd fails `ETXTBSY` whenever another thread forks while the
+    /// write descriptor is open (the child keeps its copy until its own exec):
+    /// the tests of this module fork hipcc from several threads. The write is
+    /// done by a short-lived `sh` that exits before this returns, so no fork of
+    /// this process can ever inherit a writer of the script.
+    fn write_executable(path: &Path, text: &str) {
+        #[cfg(unix)]
+        {
+            let status = Command::new("sh")
+                .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+                .arg(text)
+                .arg(path)
+                .status()
+                .expect("spawn sh to install the script");
+            assert!(status.success(), "installing {}: {status}", path.display());
+        }
+        #[cfg(not(unix))]
+        std::fs::write(path, text).unwrap();
+    }
+
     #[test]
     fn custom_arm_cache_key_cannot_alias_hipcc() {
         let baseline = KernelCompiler::hash_parts(
@@ -2912,6 +3009,33 @@ mod tests {
     }
 
     #[test]
+    fn direct_hipcc_args_map_the_source_directory_out_of_file_macros() {
+        let argv = |dir: &str| {
+            KernelCompiler::direct_hipcc_args(
+                "gfx1201",
+                &Path::new(dir).join("m.0123456789abcdef.hip"),
+                &Path::new(dir).join(".m.tmp"),
+                Vec::new(),
+            )
+        };
+        // The `__FILE__` baked into the object is `m.0123456789abcdef.hip`
+        // whatever directory the cache lives in.
+        let args = argv("/build-a/kernel-cache/gfx1201");
+        assert!(args.contains(&"-fmacro-prefix-map=/build-a/kernel-cache/gfx1201/=".to_owned()));
+        // The directory is the only difference apart from the paths themselves.
+        let other = argv("/build-b/kernel-cache/gfx1201");
+        assert_eq!(args.len(), other.len());
+        assert_eq!(
+            args.iter().filter(|a| a.contains("build-a")).count(),
+            other.iter().filter(|a| a.contains("build-b")).count()
+        );
+        // A directory with `=` cannot be spelled in a prefix map: no flag.
+        assert!(argv("/odd=dir")
+            .iter()
+            .all(|a| !a.starts_with("-fmacro-prefix-map")));
+    }
+
+    #[test]
     fn windows_shaped_rocm_root_flags_share_the_short_path_policy() {
         let long = Path::new(r"C:\Program Files\AMD\ROCm\7.2");
         let flags = KernelCompiler::rocm_root_flags_with(long, |path| {
@@ -3036,11 +3160,9 @@ mod tests {
         std::fs::create_dir_all(bin_dir).unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let _ = cmd;
             let path = bin_dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{sh}")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&path, &format!("#!/bin/sh\n{sh}"));
             path
         }
         #[cfg(windows)]
@@ -3536,6 +3658,24 @@ mod tests {
             "packaging (empty toolchain) must differ from normal cache hash"
         );
     }
+
+    #[test]
+    fn static_jit_cache_key_matches_the_instance_key_under_its_toolchain() {
+        let name = "keyed_kernel";
+        let source = "__global__ void keyed_kernel() {}";
+        for toolchain in ["", "HIP version: 7.2.0-test"] {
+            let compiler = test_compiler("-O3", toolchain);
+            assert_eq!(
+                KernelCompiler::jit_cache_key_for("gfx1151", name, source, "-O3", toolchain),
+                compiler.jit_cache_key(name, source),
+                "toolchain `{toolchain}`"
+            );
+        }
+        assert_ne!(
+            KernelCompiler::jit_cache_key_for("gfx1151", name, source, "-O3", "a"),
+            KernelCompiler::jit_cache_key_for("gfx1151", name, source, "-O3", "b")
+        );
+    }
     // Exercise both public lookup paths with separate instances so an earlier
     // successful lookup cannot hide a subsequent batch lookup.
     fn prebuilt_gate_compiler(root: &Path, with_hipcc: bool) -> KernelCompiler {
@@ -3816,7 +3956,9 @@ mod tests {
                 .collect();
             if arch == "gfx1100" {
                 // Keep the sealed inventory unchanged. The later HC x8
-                // export is gfx1201-only and does not alter gfx11 exports.
+                // export is gfx1201-only and does not alter gfx11 exports; the
+                // q8 hg4 low-LDS twin is a later gfx11 export the sealed object
+                // predates.
                 assert_eq!(
                     old.iter()
                         .copied()
@@ -3824,7 +3966,10 @@ mod tests {
                     sealed
                         .iter()
                         .copied()
-                        .chain(["indexed_attention_rope_table_f32"])
+                        .chain([
+                            "indexed_attention_attention_q8_batched_hg4_lite",
+                            "indexed_attention_rope_table_f32",
+                        ])
                         .collect::<std::collections::BTreeSet<_>>()
                 );
             }
@@ -4057,10 +4202,9 @@ mod tests {
                     .unwrap_or_else(|| compiler.hipcc_bin.clone());
                 let log = arm.join("events");
                 let wrapper = arm.join("timed-hipcc");
-                std::fs::write(&wrapper, format!(
+                write_executable(&wrapper, &format!(
                 "#!/bin/sh\ncase \" $* \" in *' -o '*) ;; *) exec '{}' \"$@\" ;; esac\nprintf 'start %s %s\\n' \"$(date +%s%N)\" \"$$\" >> '{}'\n'{}' \"$@\"\nstatus=$?\nprintf 'end %s %s\\n' \"$(date +%s%N)\" \"$$\" >> '{}'\nexit \"$status\"\n",
-                inner.display(), log.display(), inner.display(), log.display())).unwrap();
-                std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+                inner.display(), log.display(), inner.display(), log.display()));
                 compiler.hipcc_bin = wrapper;
                 let sources = [
                 "extern \"C\" __global__ void first() {} extern \"C\" __global__ void second() {}",

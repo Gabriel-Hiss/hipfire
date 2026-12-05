@@ -11,6 +11,38 @@ use crate::dispatch::{DType, Gpu, GpuTensor};
 use crate::kernels;
 use hip_bridge::{DeviceBuffer, HipResult};
 
+/// 16-bit format of the dense TP partial-sum exchange (`HIPFIRE_TP_EXCHANGE`).
+/// Both round to nearest even; bf16 keeps the f32 range, f16 has three more
+/// mantissa bits but turns `|v| > 65504` into infinity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TpExchange16 {
+    Bf16,
+    F16,
+}
+
+impl TpExchange16 {
+    pub fn pack_kernel(self) -> &'static str {
+        match self {
+            Self::Bf16 => "tp_pack16_bf16",
+            Self::F16 => "tp_pack16_f16",
+        }
+    }
+
+    pub fn fold_kernel(self) -> &'static str {
+        match self {
+            Self::Bf16 => "tp_fold16_bf16",
+            Self::F16 => "tp_fold16_f16",
+        }
+    }
+
+    pub fn graph_reduce_kernel(self) -> &'static str {
+        match self {
+            Self::Bf16 => "tp_graph_signal_reduce16_bf16_gfx1100",
+            Self::F16 => "tp_graph_signal_reduce16_f16_gfx1100",
+        }
+    }
+}
+
 /// Monotonic per-launch counter feeding the Q8 GatedDeltaNet state
 /// stochastic-rounding dither. Supplies fresh, data-INDEPENDENT entropy each
 /// requant so the rounding is genuinely unbiased across the recurrence — the
@@ -633,6 +665,128 @@ impl Gpu {
         result
     }
 
+    /// Resolve the 16-bit TP exchange kernels (`tp_pack16_*`, `tp_fold16_*`)
+    /// so a later launch never JIT-compiles (graph capture and sealed route
+    /// plans refuse a post-ready compile).
+    pub fn ensure_tp_exchange16_kernels(&mut self, fmt: TpExchange16) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "tp_exchange16",
+            kernels::TP_EXCHANGE16_SRC,
+            fmt.pack_kernel(),
+        )?;
+        self.ensure_kernel(
+            "tp_exchange16",
+            kernels::TP_EXCHANGE16_SRC,
+            fmt.fold_kernel(),
+        )
+    }
+
+    /// Convert `count` f32 partials at `src` to 16-bit `fmt` at `dst`
+    /// (round-to-nearest-even). Both are device pointers on this device; the
+    /// destination holds `2 * count` bytes and is what peers read.
+    pub fn tp_pack16(
+        &mut self,
+        fmt: TpExchange16,
+        src: *const c_void,
+        dst: *mut c_void,
+        count: usize,
+    ) -> HipResult<()> {
+        self.ensure_tp_exchange16_kernels(fmt)?;
+        let count_val = i32::try_from(count)
+            .map_err(|_| hip_bridge::HipError::new(0, "tp_pack16 count exceeds i32"))?;
+        let mut params: Vec<*mut c_void> = vec![
+            &src as *const _ as *mut c_void,
+            &dst as *const _ as *mut c_void,
+            &count_val as *const _ as *mut c_void,
+        ];
+        let vec = count / 4;
+        let block = 256u32;
+        let grid = ((vec as u32).div_ceil(block)).max(1);
+        // 4 B read + 2 B write per element.
+        let bytes = count * 6;
+        let name = fmt.pack_kernel();
+        let timer = crate::profile::begin_timer(&self.hip, "elementwise", name, bytes);
+        let result =
+            self.launch_maybe_blob(name, [grid, 1, 1], [block, 1, 1], 0, &mut params, || {
+                let mut bb = hip_bridge::KernargBlob::new();
+                bb.push_ptr(src);
+                bb.push_ptr(dst);
+                bb.push_i32(count_val);
+                bb
+            });
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// Rank-ordered 16-bit fold: `sum = [r(first_f32)] + up(srcs[0]) + ...`
+    /// (left-associated, f32 adds), then `sum_out = sum` (when non-null) and
+    /// `x = x + sum` (when `x` is non-null). `first_f32` (null for none) is a
+    /// local f32 partial taken as term 0 through the 16-bit round trip;
+    /// `srcs` are 16-bit `fmt` buffers (up to four, any of them may be a
+    /// P2P-mapped peer buffer) holding `count` elements each. With
+    /// `first_f32` null and two sources this is `x + (r(p0) + r(p1))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tp_fold16(
+        &mut self,
+        fmt: TpExchange16,
+        sum_out: *mut c_void,
+        x: *mut c_void,
+        first_f32: *const c_void,
+        srcs: &[*const c_void],
+        count: usize,
+    ) -> HipResult<()> {
+        if srcs.is_empty() && first_f32.is_null() || srcs.len() > 4 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "tp_fold16 takes 1..=4 sources (plus an optional f32 first term)",
+            ));
+        }
+        self.ensure_tp_exchange16_kernels(fmt)?;
+        let count_val = i32::try_from(count)
+            .map_err(|_| hip_bridge::HipError::new(0, "tp_fold16 count exceeds i32"))?;
+        let nsrc = srcs.len() as i32;
+        let mut s = [std::ptr::null::<c_void>(); 4];
+        s[..srcs.len()].copy_from_slice(srcs);
+        let mut params: Vec<*mut c_void> = vec![
+            &sum_out as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &first_f32 as *const _ as *mut c_void,
+            &s[0] as *const _ as *mut c_void,
+            &s[1] as *const _ as *mut c_void,
+            &s[2] as *const _ as *mut c_void,
+            &s[3] as *const _ as *mut c_void,
+            &nsrc as *const _ as *mut c_void,
+            &count_val as *const _ as *mut c_void,
+        ];
+        let vec = count / 4;
+        let block = 256u32;
+        let grid = ((vec as u32).div_ceil(block)).max(1);
+        let bytes = count * (2 * srcs.len() + 8);
+        let name = fmt.fold_kernel();
+        let timer = crate::profile::begin_timer(&self.hip, "elementwise", name, bytes);
+        let result =
+            self.launch_maybe_blob(name, [grid, 1, 1], [block, 1, 1], 0, &mut params, || {
+                let mut bb = hip_bridge::KernargBlob::new();
+                bb.push_ptr(sum_out);
+                bb.push_ptr(x);
+                bb.push_ptr(first_f32);
+                bb.push_ptr(s[0]);
+                bb.push_ptr(s[1]);
+                bb.push_ptr(s[2]);
+                bb.push_ptr(s[3]);
+                bb.push_i32(nsrc);
+                bb.push_i32(count_val);
+                bb
+            });
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     pub fn zero_f32(&mut self, x: &GpuTensor) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel("zero_f32", kernels::ZERO_F32_SRC, "zero_f32")?;
@@ -1118,6 +1272,31 @@ impl Gpu {
         head_dim: usize,
         freq_base: f32,
     ) -> HipResult<()> {
+        self.rope_scaled_f32(
+            q,
+            k,
+            pos_buf,
+            n_heads_q,
+            n_heads_k,
+            head_dim,
+            freq_base,
+            crate::rope::RopeLlama3::OFF,
+        )
+    }
+
+    /// [`Self::rope_f32`] with the Llama-3 inverse-frequency remap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_scaled_f32(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        pos_buf: &DeviceBuffer,
+        n_heads_q: usize,
+        n_heads_k: usize,
+        head_dim: usize,
+        freq_base: f32,
+        llama3: crate::rope::RopeLlama3,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel("rope", kernels::ROPE_SRC, "rope_f32")?;
         let func = &self.functions["rope_f32"];
@@ -1129,6 +1308,7 @@ impl Gpu {
         let nhk = n_heads_k as i32;
         let hd = head_dim as i32;
         let fb = freq_base;
+        let (l3f, l3m, l3a) = (llama3.inv_factor, llama3.smooth_mul, llama3.smooth_add);
 
         let mut params: Vec<*mut c_void> = vec![
             &q_ptr as *const _ as *mut c_void,
@@ -1138,6 +1318,9 @@ impl Gpu {
             &nhk as *const _ as *mut c_void,
             &hd as *const _ as *mut c_void,
             &fb as *const _ as *mut c_void,
+            &l3f as *const _ as *mut c_void,
+            &l3m as *const _ as *mut c_void,
+            &l3a as *const _ as *mut c_void,
         ];
 
         let half = (head_dim / 2) as u32;
@@ -1159,6 +1342,9 @@ impl Gpu {
                 b.push_i32(nhk);
                 b.push_i32(hd);
                 b.push_f32(fb);
+                b.push_f32(l3f);
+                b.push_f32(l3m);
+                b.push_f32(l3a);
                 b
             },
         )
@@ -1178,11 +1364,38 @@ impl Gpu {
         freq_base: f32,
         batch_size: usize,
     ) -> HipResult<()> {
+        self.rope_batched_scaled_f32(
+            q,
+            k,
+            positions,
+            n_heads_q,
+            n_heads_k,
+            head_dim,
+            freq_base,
+            batch_size,
+            crate::rope::RopeLlama3::OFF,
+        )
+    }
+
+    /// [`Self::rope_batched_f32`] with the Llama-3 inverse-frequency remap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_batched_scaled_f32(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads_q: usize,
+        n_heads_k: usize,
+        head_dim: usize,
+        freq_base: f32,
+        batch_size: usize,
+        llama3: crate::rope::RopeLlama3,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         if batch_size > GRID_Y_ROW_CHUNK {
             let (q_row, k_row) = (n_heads_q * head_dim * 4, n_heads_k * head_dim * 4);
             for (r0, rows) in grid_y_row_chunks(batch_size) {
-                self.rope_batched_f32(
+                self.rope_batched_scaled_f32(
                     &rows_tensor(q, r0, rows, q_row),
                     &rows_tensor(k, r0, rows, k_row),
                     &rows_tensor(positions, r0, rows, 4),
@@ -1191,6 +1404,7 @@ impl Gpu {
                     head_dim,
                     freq_base,
                     rows,
+                    llama3,
                 )?;
             }
             return Ok(());
@@ -1208,6 +1422,7 @@ impl Gpu {
         let mut hd = head_dim as i32;
         let mut fb = freq_base;
         let mut bs = batch_size as i32;
+        let (mut l3f, mut l3m, mut l3a) = (llama3.inv_factor, llama3.smooth_mul, llama3.smooth_add);
         let mut params: Vec<*mut c_void> = vec![
             &mut q_ptr as *mut _ as *mut c_void,
             &mut k_ptr as *mut _ as *mut c_void,
@@ -1217,6 +1432,9 @@ impl Gpu {
             &mut hd as *mut _ as *mut c_void,
             &mut fb as *mut _ as *mut c_void,
             &mut bs as *mut _ as *mut c_void,
+            &mut l3f as *mut _ as *mut c_void,
+            &mut l3m as *mut _ as *mut c_void,
+            &mut l3a as *mut _ as *mut c_void,
         ];
         let half = (head_dim / 2) as u32;
         let block = 256u32.min(half);
@@ -1237,6 +1455,9 @@ impl Gpu {
                 b.push_i32(hd);
                 b.push_f32(fb);
                 b.push_i32(bs);
+                b.push_f32(l3f);
+                b.push_f32(l3m);
+                b.push_f32(l3a);
                 b
             },
         )

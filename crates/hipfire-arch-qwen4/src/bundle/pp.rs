@@ -1329,7 +1329,10 @@ impl Qwen4Bundle {
                     for _ in 0..per_band {
                         let event = gpu
                             .hip
-                            .event_create_with_flags(hip_bridge::HIP_EVENT_DISABLE_TIMING)
+                            .event_create_with_flags(
+                                hip_bridge::HIP_EVENT_DISABLE_TIMING
+                                    | hip_bridge::HIP_EVENT_RELEASE_TO_SYSTEM,
+                            )
                             .map_err(|e| pp_error(e.to_string()))?;
                         events[index].push(event);
                     }
@@ -2535,7 +2538,8 @@ impl Qwen4Bundle {
                     .get_mut(owner)
                     .ok_or_else(|| pp_error("the output device is unavailable"))?;
                 gpu.bind_thread().map_err(BundleError::Hip)?;
-                rdna_compute::tensor_ops::argmax_f32_host(gpu, logits).map_err(BundleError::Hip)?
+                rdna_compute::tensor_ops::argmax_f32_host_stream_ordered(gpu, logits)
+                    .map_err(BundleError::Hip)?
             }
         };
         self.pp_forward_detached(
@@ -3213,6 +3217,7 @@ mod tests {
         let error = refuse_lane_spec(Some(crate::lane::LaneSpecConfig {
             k: 3,
             end_of_turn: None,
+            spec_lanes: None,
         }))
         .unwrap_err()
         .to_string();

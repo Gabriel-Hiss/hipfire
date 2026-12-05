@@ -22,11 +22,12 @@ use hip_bridge::HipRuntime;
 use radiowave::{CodeObjectCertification, KernelArgumentAccess, MutableReadCache};
 use redline_dispatch::aql::{
     load_symbols, BatchFencePolicy, Executable, FenceScope, Gfx10DispatchInitiatorPolicy,
-    Gfx10Pm4CommandBuffer, Gfx10SetShRegRecord, Gfx11ComputeResourceLimitsPolicy,
-    Gfx11DispatchInterleave, Gfx12DispatchPacing, Gfx12Pm4CommandBuffer, Gfx12RmwAcquirePolicy,
-    GpuBatchTiming, GpuDevice, GpuMultiQueueTiming, GpuSelector, HeaderPolicy, KernargBuffer,
-    KernargPool, Kernel, LaunchGeometry, PhasedMultiQueuePm4Ib, QueuePolicy, Quiescence,
-    RecordedDispatch, Runtime, SingleQueueBatchGraph, SingleQueuePm4Ib,
+    Gfx10KernelImage, Gfx10Pm4CommandBuffer, Gfx10Scratch, Gfx10ScratchFamily, Gfx10ScratchPlan,
+    Gfx10SetShRegRecord, Gfx11ComputeResourceLimitsPolicy, Gfx11DispatchInterleave,
+    Gfx12DispatchPacing, Gfx12Pm4CommandBuffer, Gfx12RmwAcquirePolicy, GpuBatchTiming, GpuDevice,
+    GpuMultiQueueTiming, GpuSelector, HeaderPolicy, KernargBuffer, KernargPool, Kernel,
+    LaunchGeometry, PhasedMultiQueuePm4Ib, QueuePolicy, Quiescence, RecordedDispatch, Runtime,
+    SingleQueueBatchGraph, SingleQueuePm4Ib,
 };
 use redline_dispatch::{
     AllocationPolicy, BindingRevision, KernargAbi, KernargField, Recorder, ReplayBindings,
@@ -35,6 +36,7 @@ use redline_dispatch::{
 
 use crate::code_object::{CodeObjectId, RecordedArtifact};
 use crate::dispatch::VmmResourceMove;
+use crate::pm4_ledger;
 
 pub(crate) mod railgun_lower;
 pub(crate) mod railgun_shadow;
@@ -69,6 +71,17 @@ enum Pm4Architecture {
     Gfx10,
     Gfx11,
     Gfx12,
+}
+
+/// What a model's retained tape is known to need from the transport, declared
+/// up front so [`ReplayController::transport_refusal`] can refuse before recording.
+#[derive(Clone, Copy, Debug)]
+pub struct RetainedTapeNeeds {
+    /// Kernargs derived from the decode position (rebinding needs PM4).
+    pub position_kernargs: bool,
+    /// Not validated on GFX10/GFX11 PM4 (scratch kernels, or decode parity vs HIP
+    /// not yet shown).
+    pub gfx10_11_pm4_unvalidated: bool,
 }
 
 /// Per-stream producer/consumer visibility for legacy (gfx10/gfx11) PM4 IBs.
@@ -161,6 +174,111 @@ impl Pm4Architecture {
                 device_name
             ))
         }
+    }
+}
+
+/// Kill switch for retained gfx10/gfx11 PM4 scratch (private-segment) rings.
+/// Default on; `0`/`false`/`off` restores the pre-A5 behaviour where a kernel
+/// with a private segment refuses the retained route.
+const PM4_SCRATCH_ENV: &str = "HIPFIRE_PMSCRATCH_PM4_SCRATCH";
+/// Upper bound on one scratch ring's backing memory. The ring is sized for the
+/// device's full wave capacity; this only trims it for huge per-wave needs.
+const PM4_SCRATCH_RING_CAP_BYTES: u64 = 256 << 20;
+
+fn pm4_scratch_enabled() -> bool {
+    hipfire_config::developer_var(PM4_SCRATCH_ENV)
+        .map(|value| !matches!(value.as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
+/// The scratch rings one retained legacy (gfx10/gfx11) PM4 route owns: one
+/// constant `COMPUTE_TMPRING_SIZE` plan sized for the largest private segment
+/// of every retained kernel, and one backing allocation per queue lane.
+///
+/// Lane `i` of every phase runs on queue `i`, and phases are serialized by the
+/// graph, so a lane's ring is never shared by two live streams; concurrent
+/// lanes get distinct rings. Rings are plain device memory the route keeps
+/// alive for as long as its IBs exist, independent of hipfire's scratch-buffer
+/// growth (which only re-resolves resource bindings in kernargs).
+struct Pm4ScratchRings {
+    plan: Option<Gfx10ScratchPlan>,
+    pool: Option<KernargPool>,
+    rings: Vec<(KernargBuffer, Gfx10Scratch)>,
+}
+
+impl Pm4ScratchRings {
+    fn for_kernels(
+        architecture: Pm4Architecture,
+        device: &GpuDevice,
+        kernels: &[Kernel],
+    ) -> Result<Self, String> {
+        let none = Self {
+            plan: None,
+            pool: None,
+            rings: Vec::new(),
+        };
+        let family = match architecture {
+            Pm4Architecture::Gfx10 => Gfx10ScratchFamily::Gfx10,
+            Pm4Architecture::Gfx11 => Gfx10ScratchFamily::Gfx11,
+            Pm4Architecture::Gfx12 => return Ok(none),
+        };
+        if !pm4_scratch_enabled() {
+            return Ok(none);
+        }
+        // Kernels whose descriptor cannot be adapted fail at their own
+        // dispatch with the kernel's name; they do not size the ring.
+        let required = kernels
+            .iter()
+            .filter_map(|kernel| Gfx10KernelImage::from_hsa(kernel).ok())
+            .map(|image| image.scratch_bytes_per_wave())
+            .max()
+            .unwrap_or(0);
+        if required == 0 {
+            return Ok(none);
+        }
+        let topology = device
+            .scratch_topology()
+            .map_err(|error| format!("PM4 scratch topology: {error}"))?;
+        let plan = Gfx10ScratchPlan::new(family, topology, required, PM4_SCRATCH_RING_CAP_BYTES)
+            .map_err(|error| format!("PM4 scratch ring: {error}"))?;
+        let pool = KernargPool::discover_device_local(device)
+            .map_err(|error| format!("PM4 scratch pool: {error}"))?;
+        eprintln!(
+            "[redline] PM4 scratch ring arch={} need_per_wave={required} bytes_per_wave={} \
+             wave_slots={} backing_bytes_per_lane={} tmpring_size={:#010x}",
+            device.name(),
+            plan.bytes_per_wave(),
+            plan.slots(),
+            plan.backing_bytes(),
+            plan.tmpring_size(),
+        );
+        Ok(Self {
+            plan: Some(plan),
+            pool: Some(pool),
+            rings: Vec::new(),
+        })
+    }
+
+    /// The ring for queue lane `lane`, allocating it (and any lower lane's) on
+    /// first use. `None` when no retained kernel has a private segment.
+    fn ring(&mut self, lane: usize) -> Result<Option<Gfx10Scratch>, String> {
+        let (Some(plan), Some(pool)) = (self.plan, self.pool.as_ref()) else {
+            return Ok(None);
+        };
+        while self.rings.len() <= lane {
+            let backing = pool
+                .allocate_scratch_backing(plan.backing_bytes() as usize)
+                .map_err(|error| format!("PM4 scratch backing: {error}"))?;
+            let scratch = plan
+                .bind(backing.address() as usize as u64)
+                .map_err(|error| format!("PM4 scratch backing: {error}"))?;
+            self.rings.push((backing, scratch));
+        }
+        Ok(Some(self.rings[lane].1))
+    }
+
+    fn into_backings(self) -> Vec<KernargBuffer> {
+        self.rings.into_iter().map(|(backing, _)| backing).collect()
     }
 }
 
@@ -277,7 +395,8 @@ impl Pm4Commands {
                 }
                 .with_dispatch_initiator_policy(dispatch_initiator_policy)
                 .with_dispatch_interleave(dispatch_interleave)
-                .with_resource_limits_policy(resource_limits_policy);
+                .with_resource_limits_policy(resource_limits_policy)
+                .with_gfx11_cwsr_priv(gfx11_cwsr_priv(architecture));
                 Self::Legacy {
                     architecture,
                     commands,
@@ -397,6 +516,36 @@ impl Pm4Commands {
             }
         }
     }
+
+    /// The architecture-matched system-scope `ACQUIRE_MEM` for a railgun
+    /// `Rung::System` boundary: `acquire_system_gfx12` (GCR 0xc3b1) on gfx12,
+    /// ROCr's gfx10+ system acquire on a legacy stream.
+    fn system_acquire(&mut self) {
+        match self {
+            Self::Gfx12(commands) => commands.acquire_system_gfx12(),
+            Self::Legacy { commands, .. } => commands.acquire_system(),
+        }
+    }
+
+    /// The PM4 architecture this stream was built for.
+    fn architecture(&self) -> Pm4Architecture {
+        match self {
+            Self::Gfx12(_) => Pm4Architecture::Gfx12,
+            Self::Legacy { architecture, .. } => *architecture,
+        }
+    }
+
+    /// The gfx11 command dwords (railgun's owned gfx1100 lowering checks them).
+    fn gfx11_dwords(&self) -> Option<&[u32]> {
+        match self {
+            Self::Legacy {
+                architecture: Pm4Architecture::Gfx11,
+                commands,
+                ..
+            } => Some(commands.dwords()),
+            _ => None,
+        }
+    }
     /// Trailing release at the tape terminal: drain shaders, then emit the
     /// architecture-matched full-system acquire so GL2 is written back for a
     /// non-shader next consumer (e.g. an SDMA H2D copy). `CS_PARTIAL_FLUSH`
@@ -457,6 +606,14 @@ impl Pm4Commands {
             Self::Gfx12(commands) => commands
                 .dispatch(kernel, geometry, dynamic_group_bytes, kernarg_address)
                 .map_err(|error| error.to_string()),
+        }
+    }
+
+    /// Pin the route's scratch ring on this stream (legacy gfx10/gfx11 only;
+    /// gfx12 has none and `None` leaves the stream untouched).
+    fn set_scratch(&mut self, scratch: Option<Gfx10Scratch>) {
+        if let (Self::Legacy { commands, .. }, Some(scratch)) = (self, scratch) {
+            *commands = std::mem::take(commands).with_scratch(scratch);
         }
     }
 
@@ -931,6 +1088,26 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             read(40),
             read(48),
             write(56),
+        ]);
+    }
+    if kernel == "fused_rmsnorm_proj4_mq4g256v2_fold_gfx1201" {
+        // A0..A3 weights, x, norm weight, signs1, signs2 (read); y0..y3 and
+        // the rotated x_rot (write). A qkv (3-source) launch passes A3/y3 as
+        // aliases of A2/y2 with m3 == 0.
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            read(24),
+            read(32),
+            read(40),
+            read(48),
+            read(56),
+            write(64),
+            write(72),
+            write(80),
+            write(88),
+            write(96),
         ]);
     }
     if matches!(
@@ -1779,6 +1956,10 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "gemv_mixed_moe_down_k8_indexed_batched_expanded"
     ) {
         return Some(64);
+    }
+    if kernel == "fused_rmsnorm_proj4_mq4g256v2_fold_gfx1201" {
+        // 13 ptr + m0..m3 + nw + eps = 128 explicit bytes (no hidden arguments).
+        return Some(128);
     }
     if matches!(
         kernel,
@@ -3291,6 +3472,136 @@ fn gfx1100_experiment_alias(architecture: Pm4Architecture, device_name: &str) ->
     }
 }
 
+/// GFX11 raw-PM4 dispatches must set `COMPUTE_PGM_RSRC1.PRIV` (bit 20) for
+/// CWSR. The AQL dispatch microcode sets it implicitly; without it a queue
+/// preemption (CWSR save/restore) during a retained PM4 dispatch faulted on
+/// gfx1100 with an SQC page-0 read (see
+/// docs/investigations/2026-10-29-gfx11-pm4-cwsr-priv.md).
+///
+/// Negative control (test-only, default off):
+/// `HIPFIRE_DEBUG_PM4_NO_CWSR_PRIV=1` leaves the bit clear on GFX11 so the
+/// fault can be reproduced against the same build.
+fn gfx11_cwsr_priv(architecture: Pm4Architecture) -> bool {
+    if architecture != Pm4Architecture::Gfx11 {
+        return false;
+    }
+    if hipfire_config::process_value("HIPFIRE_DEBUG_PM4_NO_CWSR_PRIV").as_deref() == Some("1") {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            eprintln!("[redline] DEBUG negative control: gfx11 COMPUTE_PGM_RSRC1.PRIV not set")
+        });
+        return false;
+    }
+    true
+}
+
+/// DEBUG (test-only, default off): `HIPFIRE_DEBUG_FORCE_EVICT_MS=N` starts one
+/// background thread, on the first PM4 replay, that registers a 2 MiB
+/// anonymous host buffer with `hipHostRegister` (a KFD userptr BO) and every
+/// N ms drops and re-faults one of its pages (`madvise(MADV_DONTNEED)` plus a
+/// write). Each drop fires the userptr MMU notifier, so KFD evicts (preempts,
+/// CWSR-saves) and later restores every queue of the process. It drives the
+/// queue-preemption path without a profiler; it is a repro aid, not a
+/// production setting. Linux only (KFD userptr); elsewhere the knob is ignored.
+#[cfg(unix)]
+fn debug_force_evict_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(ms) = hipfire_config::process_value("HIPFIRE_DEBUG_FORCE_EVICT_MS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    else {
+        return;
+    };
+    ONCE.call_once(move || {
+        unsafe extern "C" {
+            fn dlopen(name: *const std::ffi::c_char, flags: i32) -> *mut std::ffi::c_void;
+            fn dlsym(
+                h: *mut std::ffi::c_void,
+                name: *const std::ffi::c_char,
+            ) -> *mut std::ffi::c_void;
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const PROT_READ_WRITE: i32 = 0x1 | 0x2;
+        const MAP_PRIVATE_ANONYMOUS: i32 = 0x02 | 0x20;
+        const RTLD_LAZY_NOLOAD: i32 = 0x1 | 0x4;
+        const MADV_DONTNEED: i32 = 4;
+        let len: usize = 2 << 20;
+        let buf = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ_WRITE,
+                MAP_PRIVATE_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if buf as isize == -1 {
+            eprintln!("[force-evict] mmap failed");
+            return;
+        }
+        unsafe { std::ptr::write_bytes(buf as *mut u8, 1, len) };
+        // The HIP runtime is already loaded by the time a PM4 replay runs.
+        let handle = [c"libamdhip64.so", c"libamdhip64.so.6", c"libamdhip64.so.7"]
+            .iter()
+            .map(|name| unsafe { dlopen(name.as_ptr(), RTLD_LAZY_NOLOAD) })
+            .find(|h| !h.is_null());
+        let Some(handle) = handle else {
+            eprintln!("[force-evict] libamdhip64 not loaded");
+            return;
+        };
+        let register = unsafe { dlsym(handle, c"hipHostRegister".as_ptr()) };
+        if register.is_null() {
+            eprintln!("[force-evict] hipHostRegister missing");
+            return;
+        }
+        let register: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
+            unsafe { std::mem::transmute(register) };
+        let status = unsafe { register(buf, len, 0) };
+        eprintln!("[force-evict] hipHostRegister({len} B) status={status} period={ms} ms");
+        if status != 0 {
+            return;
+        }
+        let addr = buf as usize;
+        std::thread::Builder::new()
+            .name("force-evict".into())
+            .spawn(move || {
+                let mut drops: u64 = 0;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    let page = addr + ((drops as usize % 512) << 12);
+                    unsafe {
+                        madvise(page as *mut std::ffi::c_void, 4096, MADV_DONTNEED);
+                        std::ptr::write_volatile(page as *mut u8, 1);
+                    }
+                    drops += 1;
+                    if drops.is_multiple_of(1000) {
+                        eprintln!("[force-evict] {drops} drops");
+                    }
+                }
+            })
+            .ok();
+    });
+}
+
+#[cfg(not(unix))]
+fn debug_force_evict_start() {
+    if hipfire_config::process_value("HIPFIRE_DEBUG_FORCE_EVICT_MS").is_some() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            eprintln!("[force-evict] HIPFIRE_DEBUG_FORCE_EVICT_MS needs Linux KFD; ignored")
+        });
+    }
+}
+
 fn gfx10_dispatch_initiator_policy(
     architecture: Pm4Architecture,
     device_name: &str,
@@ -4403,6 +4714,34 @@ fn replay_sequence_hash<'a>(launches: impl IntoIterator<Item = &'a RecordedHipLa
     hash
 }
 
+/// One retained launch as a dispatch-ledger row (`HIPFIRE_REDLINE_LEDGER`).
+/// Only called with the ledger on, at prepare time.
+fn ledger_dispatch_row(launch: &RecordedHipLaunch) -> pm4_ledger::DispatchRow {
+    pm4_ledger::DispatchRow {
+        kernel: launch.kernel.clone(),
+        artifact: pm4_ledger::ArtifactRow::of(
+            launch
+                .artifact
+                .as_deref()
+                .expect("prepare resolved an owning code object for every retained launch"),
+        ),
+        grid: launch.grid,
+        block: launch.block,
+        shared_mem: launch.shared_mem,
+        grid_binding: launch.grid_binding.map(
+            |ReplayGridBinding::PositionCeilDiv {
+                 axis,
+                 addend,
+                 divisor,
+             }| pm4_ledger::GridBindingRow {
+                axis,
+                addend,
+                divisor,
+            },
+        ),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReplayObservation {
     pub count: u64,
@@ -4915,7 +5254,25 @@ impl PreparedPm4Graph {
     unsafe fn replay_and_wait_profiled_checked(
         &mut self,
     ) -> Result<GpuMultiQueueTiming, (redline_dispatch::aql::ReplayError, Quiescence)> {
-        if dispatch_profile_enabled() {
+        // SAFETY: same contract as this method's # Safety.
+        unsafe { self.replay_and_wait_profiled_spans(None) }
+    }
+
+    /// [`Self::replay_and_wait_profiled_checked`] that also hands the
+    /// per-dispatch spans of an instrumented single-queue tape to `spans_out`
+    /// (`HIPFIRE_REDLINE_LEDGER_TIMING`). `None` is exactly the historical
+    /// behaviour; a phased tape has no per-dispatch spans and leaves
+    /// `spans_out` untouched.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`Self::replay_and_wait_profiled_checked`].
+    unsafe fn replay_and_wait_profiled_spans(
+        &mut self,
+        spans_out: Option<&mut Vec<u64>>,
+    ) -> Result<GpuMultiQueueTiming, (redline_dispatch::aql::ReplayError, Quiescence)> {
+        let diagnostic = dispatch_profile_enabled();
+        if diagnostic || spans_out.is_some() {
             if let Self::Single(graph) = self {
                 // Execute the instrumented graph once. Reuse the same timestamp
                 // vector for whole-tape timing and the one-line legacy report.
@@ -4924,8 +5281,12 @@ impl PreparedPm4Graph {
                     .map_err(|(error, q)| (error, q))?;
                 static REPORTED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
-                if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                if diagnostic && !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     report_dispatch_spans(&spans);
+                }
+                if let Some(out) = spans_out {
+                    out.clear();
+                    out.extend_from_slice(&spans);
                 }
                 return Ok(timing);
             }
@@ -5040,6 +5401,9 @@ pub struct PreparedPm4Replay {
     /// through every replay; dropped only after queue quiescence via normal
     /// PreparedPm4Replay teardown (field order: graph first).
     _dependency_fence: Option<KernargBuffer>,
+    /// Scratch-ring backing allocations (one per queue lane) the IBs address
+    /// by absolute VA; freed only after `graph` has quiesced.
+    _scratch: Vec<KernargBuffer>,
     dynamic_gdn_frames: Vec<usize>,
     dynamic_kernarg_bindings: Vec<(usize, ReplayKernargBinding)>,
     dynamic_grids: Vec<(usize, ReplayGridBinding, [u32; 3], [u32; 3])>,
@@ -5058,6 +5422,9 @@ pub struct PreparedPm4Replay {
     /// and u32 dynamic bindings). Precomputed once at prepare time.
     bound_exempt_ranges: Vec<Vec<(usize, usize)>>,
     encoded_revision: BindingRevision,
+    /// Replay counters of the dispatch ledger (`HIPFIRE_REDLINE_LEDGER`);
+    /// `None` unless the ledger is on, in which case replay does nothing extra.
+    ledger: Option<std::sync::Arc<pm4_ledger::Program>>,
 }
 
 impl PreparedPm4Replay {
@@ -5090,6 +5457,7 @@ impl PreparedPm4Replay {
                 });
             }
         }
+        debug_force_evict_start();
         let patch_started = crate::gap_timing::now();
         // Patch typed kernarg bindings while queue is quiescent.
         // Single code path shared with recorded-HIP replay: both transports
@@ -5165,16 +5533,26 @@ impl PreparedPm4Replay {
         }
         crate::gap_timing::add_since(crate::gap_timing::Slot::Patch, patch_started);
         let wait_started = crate::gap_timing::now();
+        // Ledger timing mode (`HIPFIRE_REDLINE_LEDGER_TIMING`) asks the
+        // instrumented tape for its per-dispatch spans; otherwise `None` and
+        // an empty (unallocated) vector: the historical replay.
+        let mut ledger_spans = Vec::new();
+        let want_spans = self
+            .ledger
+            .as_deref()
+            .is_some_and(pm4_ledger::Program::wants_spans);
         // SAFETY: forwarded from the caller that owns the model allocations.
-        let result = unsafe { self.graph.replay_and_wait_profiled_checked() }.map_err(
-            |(error, quiescence)| RetainedReplayFailure {
-                error: error.to_string(),
-                quiescence: match quiescence {
-                    Quiescence::Proven => ReplayQuiescence::Proven,
-                    Quiescence::Unknown => ReplayQuiescence::Unknown,
-                },
+        let result = unsafe {
+            self.graph
+                .replay_and_wait_profiled_spans(want_spans.then_some(&mut ledger_spans))
+        }
+        .map_err(|(error, quiescence)| RetainedReplayFailure {
+            error: error.to_string(),
+            quiescence: match quiescence {
+                Quiescence::Proven => ReplayQuiescence::Proven,
+                Quiescence::Unknown => ReplayQuiescence::Unknown,
             },
-        );
+        });
         crate::gap_timing::add_since(crate::gap_timing::Slot::SubmitWait, wait_started);
         if let Ok(timing) = &result {
             crate::gap_timing::add_ns(
@@ -5184,6 +5562,16 @@ impl PreparedPm4Replay {
                     .saturating_sub(timing.first_start)
                     .saturating_mul(1_000_000_000)
                     / timing.frequency_hz.max(1),
+            );
+        }
+        if let (Some(ledger), Ok(timing)) = (self.ledger.as_deref(), &result) {
+            ledger.note_replay(
+                timing
+                    .last_end
+                    .saturating_sub(timing.first_start)
+                    .saturating_mul(1_000_000_000)
+                    / timing.frequency_hz.max(1),
+                &ledger_spans,
             );
         }
         result
@@ -6113,6 +6501,9 @@ impl ReplayController {
         dispatch_profile: bool,
         allow_uncalibrated: bool,
     ) -> Result<(usize, u32, u64), String> {
+        // `HIPFIRE_REDLINE_LEDGER_TIMING=1` (ledger on): prepare the per-dispatch
+        // timestamp tape. Perturbing and recorded as such; off unless requested.
+        let dispatch_profile = dispatch_profile || pm4_ledger::timing_requested();
         if !allow_uncalibrated && !self.position_bindings_calibrated {
             return Err(
                 "position bindings not calibrated; call synthesize_position_bindings or explicitly opt out via prepare_pm4_prefix_allow_uncalibrated".to_owned(),
@@ -6245,6 +6636,7 @@ impl ReplayController {
             kernargs.push(kernarg);
             geometries.push(geometry);
         }
+        let mut scratch_rings = Pm4ScratchRings::for_kernels(pm4_architecture, &device, &kernels)?;
         // GDN frames, synthesized position bindings and engine-declared
         // bindings, from the one builder the recorded-HIP oracle also uses. New
         // tapes leave the legacy `dynamic_gdn_frames` vector empty so replay has
@@ -6365,6 +6757,9 @@ impl ReplayController {
         }
         let mut dependency_fence = None;
         let mut dispatch_boundaries = Vec::new();
+        // Execution-slot -> recorded-index map for the ledger, only when the
+        // single-IB reorder permutes the tape and the ledger is on.
+        let mut ledger_exec_order: Option<Vec<usize>> = None;
         let (graph, command_dwords) = if queue_limit == 1 {
             let recorded = &self.recorded[..prefix];
             let reorder_window = pm4_single_ib_reorder_from_config(device.name());
@@ -6396,6 +6791,9 @@ impl ReplayController {
                     order
                 }
             };
+            if reorder_window.is_some() && pm4_ledger::enabled() {
+                ledger_exec_order = Some(order.clone());
+            }
             let dependency_mode = match gfx1010_dependency {
                 Gfx1010DependencyPolicy::ReleaseWait => {
                     let fence = pool
@@ -6423,6 +6821,7 @@ impl ReplayController {
                 resource_limits_policy,
                 dependency_mode,
             );
+            commands.set_scratch(scratch_rings.ring(0)?);
             let pacing = if dispatch_profile {
                 Gfx12DispatchPacing::None
             } else {
@@ -6769,7 +7168,7 @@ impl ReplayController {
                 };
                 if lane_count > 1 {
                     let mut lanes = (0..lane_count)
-                        .map(|_| {
+                        .map(|lane_index| -> Result<Pm4Commands, String> {
                             let mut commands = Pm4Commands::new(
                                 pm4_architecture,
                                 self.pm4_register_policy,
@@ -6777,10 +7176,11 @@ impl ReplayController {
                                 dispatch_interleave,
                                 resource_limits_policy,
                             );
+                            commands.set_scratch(scratch_rings.ring(lane_index)?);
                             commands.acquire_entry(gfx12_gcr_trim, entry_acquire_policy);
-                            commands
+                            Ok(commands)
                         })
-                        .collect::<Vec<_>>();
+                        .collect::<Result<Vec<_>, String>>()?;
                     let lane_indices = if let Some(split) = phase.lane_split {
                         if lane_count != 2 || split == 0 || split >= phase.indices.len() {
                             return Err(format!(
@@ -6861,6 +7261,7 @@ impl ReplayController {
                     dispatch_interleave,
                     resource_limits_policy,
                 );
+                commands.set_scratch(scratch_rings.ring(0)?);
                 commands.acquire_entry(gfx12_gcr_trim, entry_acquire_policy);
                 let mut resource_frontier = ResourceFrontier::default();
                 for (position, index) in phase.indices.iter().copied().enumerate() {
@@ -6979,6 +7380,29 @@ impl ReplayController {
             &dynamic_kernarg_bindings,
             &dynamic_gdn_frames,
         );
+        // Retain-time dispatch ledger (`HIPFIRE_REDLINE_LEDGER`): one row per
+        // retained dispatch, written here and never on the replay path.
+        let ledger = if pm4_ledger::enabled() {
+            pm4_ledger::register_program(
+                pm4_ledger::ProgramMeta {
+                    device_ordinal,
+                    arch: device.name().to_owned(),
+                    pm4_architecture: format!("{pm4_architecture:?}"),
+                    command_dwords,
+                    queue_id,
+                    queues: graph.queue_count(),
+                    phases: graph.phase_count(),
+                    sequence_hash: replay_sequence_hash(self.recorded.iter().take(prefix)),
+                    exec_order: ledger_exec_order,
+                    timing: dispatch_profile,
+                    pid: std::process::id(),
+                    prepared_unix_ms: pm4_ledger::unix_ms(),
+                },
+                self.recorded.iter().take(prefix).map(ledger_dispatch_row),
+            )
+        } else {
+            None
+        };
         self.prepared_pm4 = Some(PreparedPm4Replay {
             graph,
             _kernels: kernels,
@@ -6987,6 +7411,7 @@ impl ReplayController {
                 .rposition(|kernarg| kernarg.is_device_local() && !kernarg.is_empty()),
             kernargs,
             _dependency_fence: dependency_fence,
+            _scratch: scratch_rings.into_backings(),
             dynamic_gdn_frames,
             dynamic_kernarg_bindings,
             dynamic_grids,
@@ -6998,6 +7423,7 @@ impl ReplayController {
             bound_explicit_lens,
             bound_exempt_ranges,
             encoded_revision: self.binding_revision,
+            ledger,
         });
         self.route_identities_sealed = true;
         self.state = ReplayState::Ready;
@@ -7175,6 +7601,9 @@ impl ReplayController {
             }
         }
         // Quiescence proven: safe to release retained resources.
+        // Replays are complete: persist the ledger's cumulative counters (no-op
+        // unless `HIPFIRE_REDLINE_LEDGER` is set).
+        pm4_ledger::flush_all();
         self.prepared_pm4 = None;
         self.prepared = None;
         self.prepared_max_position = None;
@@ -8172,6 +8601,33 @@ impl ReplayController {
         self.transport == ReplayTransport::Pm4Ib
     }
 
+    /// Why this transport cannot prepare a retained tape with `needs` on `arch`,
+    /// known before anything records. A model refuses at arm time on `Some` so
+    /// the arming forward runs on plain HIP instead of on the recorded route
+    /// (a prepare that fails after recording leaves that forward's output).
+    pub fn transport_refusal(&self, arch: &str, needs: RetainedTapeNeeds) -> Option<&'static str> {
+        match self.transport {
+            ReplayTransport::AqlPackets if needs.position_kernargs => Some(
+                "linear AQL cannot rebind the position-derived kernargs of this tape (it needs PM4)",
+            ),
+            ReplayTransport::AqlPackets => None,
+            ReplayTransport::Pm4Ib => match Pm4Architecture::from_name(arch) {
+                Err(_) => Some("retained PM4 has no register map for this arch"),
+                // ponytail: lift Gfx11 with HIPF-254 (after HIPF-253 gfx11 scratch);
+                // Gfx10 stays until gfx10 PM4 scratch exists.
+                Ok(Pm4Architecture::Gfx10 | Pm4Architecture::Gfx11)
+                    if needs.gfx10_11_pm4_unvalidated =>
+                {
+                    Some(
+                        "GFX10/GFX11 PM4 replay of this tape is unvalidated (scratch dispatch: \
+                         HIPF-253; decode parity vs HIP: HIPF-254)",
+                    )
+                }
+                Ok(_) => None,
+            },
+        }
+    }
+
     /// Whether the *current forward* is inside the retained body: the controller
     /// would record this forward into the tape, or route it through a prepared
     /// plan.
@@ -8572,6 +9028,7 @@ mod tests {
         "fused_qkvza_mq4g256v2_k2048_hoist_x32_gfx1100",
         "fused_qkv_mq4g256v2",
         "fused_qkv_mq4g256v2_k2048_x_buffer_gfx1100",
+        "fused_rmsnorm_proj4_mq4g256v2_fold_gfx1201",
         "fused_gate_up_mq4g256v2",
         "fused_gate_up_mq4g256v2_k5120_gfx1100",
         "fused_gate_up_mq4g256v2_k5120_gfx1201",
@@ -8845,6 +9302,30 @@ mod tests {
         // The Legacy arch gate is untouched: the gfx11 flag path still
         // reports false on gfx12 even when configured.
         assert!(!pm4_vmem_acquire_arch_enabled(Pm4Architecture::Gfx12, true));
+    }
+
+    #[test]
+    fn transport_refusal_is_known_before_recording() {
+        let qwen4 = RetainedTapeNeeds {
+            position_kernargs: true,
+            gfx10_11_pm4_unvalidated: true,
+        };
+        let plain = RetainedTapeNeeds {
+            position_kernargs: false,
+            gfx10_11_pm4_unvalidated: false,
+        };
+        let mut c = ReplayController::new(ReplayBackendRequest::Auto);
+        c.transport = ReplayTransport::AqlPackets;
+        assert!(c.transport_refusal("gfx1201", qwen4).is_some());
+        assert!(c.transport_refusal("gfx1151", plain).is_none());
+        c.transport = ReplayTransport::Pm4Ib;
+        for arch in ["gfx1151", "gfx1100", "gfx1030"] {
+            assert!(c.transport_refusal(arch, qwen4).is_some(), "{arch}");
+            assert!(c.transport_refusal(arch, plain).is_none(), "{arch}");
+        }
+        assert!(c.transport_refusal("gfx1201", qwen4).is_none());
+        // No PM4 register map: prepare would fail after recording.
+        assert!(c.transport_refusal("gfx942", plain).is_some());
     }
 
     #[test]

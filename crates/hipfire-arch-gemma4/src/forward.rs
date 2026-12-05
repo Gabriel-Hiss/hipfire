@@ -207,6 +207,13 @@ pub fn decode_step_with_graph(
             .map_err(|e| format!("gemma4 graph: stream_create: {e:?}"))?;
         gpu.active_stream = Some(s);
     }
+    // A replay step is steady state: no null-stream submission from here to the logits
+    // (`HIPFIRE_NULL_STREAM_LEDGER=deny` fails one).
+    let _step = gpu
+        .graphs
+        .graph_exec
+        .is_some()
+        .then(hip_bridge::null_stream::steady_step);
 
     // Embedding lookup + √dim scale OUTSIDE the captured region — token_id is
     // baked into the embedding kernarg. Runs on the active stream, ordered
@@ -252,9 +259,9 @@ pub fn decode_step_with_graph(
     }
     state.n_tokens = position as usize + 1;
 
-    // Logits download is outside the captured region (sync dtoh completes after
-    // the captured kernels, which the device observes on the active stream).
-    gpu.download_f32(&state.logits)
+    // Logits download is outside the captured region, ordered on the active stream behind the
+    // replayed kernels (no legacy null-stream hop per token).
+    gpu.download_f32_stream_ordered(&state.logits)
         .map_err(|e| format!("gemma4 graph: download logits: {e:?}"))
 }
 
@@ -284,6 +291,10 @@ fn embed_lookup(
             .embedding_lookup(&weights.embed_tokens, &state.x, token_id, dim)
             .map_err(|e| format!("gemma4: embed f32: {e:?}"))?,
         EmbeddingFormat::Q4K => return Err("gemma4: Q4K embedding format unsupported".to_string()),
+        EmbeddingFormat::Ggml(_) => return Err(
+            "GGUF-native embedding tables are served by the dense qwen35 decode/prefill route only"
+                .to_string(),
+        ),
     }
     gpu.scale_f32(&state.x, cfg.embed_scale)
         .map_err(|e| format!("gemma4: embed scale: {e:?}"))?;
@@ -314,6 +325,10 @@ fn embedding_lookup_to(
             .embedding_lookup(table, dst, token_id, dim)
             .map_err(|e| format!("gemma4: {label} f32: {e:?}")),
         EmbeddingFormat::Q4K => Err(format!("gemma4: {label} Q4K embedding format unsupported")),
+        EmbeddingFormat::Ggml(_) => Err(
+            "GGUF-native embedding tables are served by the dense qwen35 decode/prefill route only"
+                .to_string(),
+        ),
     }
 }
 
@@ -337,6 +352,10 @@ fn embedding_lookup_batched_to(
         }
         EmbeddingFormat::Q8_0 => gpu.embedding_lookup_q8_batched(table, dst, token_ids, batch, dim),
         EmbeddingFormat::F32 | EmbeddingFormat::Q4K => return Ok(false),
+        EmbeddingFormat::Ggml(_) => return Err(
+            "GGUF-native embedding tables are served by the dense qwen35 decode/prefill route only"
+                .to_string(),
+        ),
     };
     result
         .map(|_| true)
@@ -1178,6 +1197,10 @@ fn embed_lookup_row(
             .embedding_lookup(&weights.embed_tokens, dst, token_id, dim)
             .map_err(|e| format!("gemma4 forward_batch embed f32: {e:?}")),
         EmbeddingFormat::Q4K => Err("gemma4 forward_batch: Q4K embedding unsupported".to_string()),
+        EmbeddingFormat::Ggml(_) => Err(
+            "GGUF-native embedding tables are served by the dense qwen35 decode/prefill route only"
+                .to_string(),
+        ),
     }
 }
 
