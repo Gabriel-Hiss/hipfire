@@ -3019,9 +3019,14 @@ mod tests {
             )
         };
         // The `__FILE__` baked into the object is `m.0123456789abcdef.hip`
-        // whatever directory the cache lives in.
+        // whatever directory the cache lives in. The mapped prefix ends with
+        // the platform's separator, the one `Path::join` inserted.
         let args = argv("/build-a/kernel-cache/gfx1201");
-        assert!(args.contains(&"-fmacro-prefix-map=/build-a/kernel-cache/gfx1201/=".to_owned()));
+        let map = format!(
+            "-fmacro-prefix-map=/build-a/kernel-cache/gfx1201{}=",
+            std::path::MAIN_SEPARATOR
+        );
+        assert!(args.contains(&map), "{args:?}");
         // The directory is the only difference apart from the paths themselves.
         let other = argv("/build-b/kernel-cache/gfx1201");
         assert_eq!(args.len(), other.len());
